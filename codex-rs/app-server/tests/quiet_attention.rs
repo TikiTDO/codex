@@ -75,6 +75,7 @@ async fn quiet_attention_idle_case(
             source_ref: "cue:fixture".into(),
             sender: Some("fixture-peer".into()),
         }],
+        presentation_hint: None,
     };
     let receipt: ThreadAttentionResponse = timeout(
         READ_TIMEOUT,
@@ -281,6 +282,7 @@ async fn quiet_attention_invalid_metadata_never_admits_or_calls_model() -> Resul
             source_ref: "this is prose, not a coordinate".into(),
             sender: Some("fixture-peer".into()),
         }],
+        presentation_hint: None,
     };
     let request_id = app
         .send_request("thread/attention", Some(serde_json::to_value(params)?))
@@ -425,6 +427,7 @@ async fn quiet_attention_consumed_steer_case(
                     source_ref: "cue:consumed-fixture".into(),
                     sender: Some("fixture-peer".into()),
                 }],
+                presentation_hint: None,
             },
         })
         .await?;
@@ -609,5 +612,382 @@ async fn quiet_attention_consumed_steer_case(
             .success()
     );
     server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn quiet_attention_resume_condenses_native_monitor_batches_and_preserves_mixed_version_receipts()
+-> Result<()> {
+    use codex_app_server_protocol::ThreadAttentionHeldReason;
+    use codex_app_server_protocol::ThreadAttentionNotification;
+    use codex_app_server_protocol::ThreadAttentionPresentationHint;
+    use codex_app_server_protocol::WarningNotification;
+    use std::io::Write;
+
+    let server =
+        create_mock_responses_server_sequence(vec![create_final_assistant_message_sse_response(
+            "seed turn complete",
+        )?])
+        .await;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri()).write(home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let thread = app
+        .start_thread(ThreadStartParams::default())
+        .await?
+        .thread;
+
+    // Admit one real native wrapped monitor batch (unhinted, matching pre-upgrade live bridge).
+    let seed_batch = "batch:batch-mira-immediate-1-zz-seed";
+    let seed_receipt: ThreadAttentionResponse = timeout(
+        READ_TIMEOUT,
+        app.request(|request_id| ClientRequest::ThreadAttention {
+            request_id,
+            params: ThreadAttentionParams {
+                thread_id: thread.id.clone(),
+                batch_id: seed_batch.into(),
+                origins: vec![ThreadAttentionOrigin {
+                    kind: ThreadAttentionOriginKind::Monitor,
+                    source_ref: format!("{seed_batch}/0"),
+                    sender: None,
+                }],
+                presentation_hint: None,
+            },
+        }),
+    )
+    .await??;
+    assert!(matches!(
+        seed_receipt,
+        ThreadAttentionResponse::Accepted {
+            delivery: ThreadAttentionDelivery::Started,
+            ..
+        }
+    ));
+    timeout(READ_TIMEOUT, async {
+        loop {
+            let JSONRPCMessage::Notification(n) = app.read_next_message().await? else {
+                continue;
+            };
+            if n.method == "turn/completed" {
+                break;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+
+    let resumed_for_path: ThreadResumeResponse = timeout(
+        READ_TIMEOUT,
+        app.request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: thread.id.clone(),
+                ..Default::default()
+            },
+        }),
+    )
+    .await??;
+    let rollout_path = resumed_for_path
+        .thread
+        .path
+        .expect("materialized rollout path");
+    assert!(
+        timeout(READ_TIMEOUT, app.shutdown_gracefully())
+            .await??
+            .success()
+    );
+    drop(app);
+
+    // Append 134 REAL wrapped native monitor batch receipts (kind="monitor", sender=None,
+    // sourceRef="batch:<id>/0" — matching tools/codex-attention/monitor_batches.go):
+    // - 80 old chatter monitor batches (presentationHint="chatter")
+    // - 40 old legacy/operator unhinted monitor batches (NO presentationHint field on disk!)
+    // - 1 fresh direct reply through the native monitor batch path (kind="monitor", sender=None,
+    //   presentationHint="directReply")
+    // - 1 unanswered question (Held BlockingRequest, kind="monitor", sender=None)
+    // - 12 newer chatter monitor batches arriving after the direct reply.
+    let existing = std::fs::read_to_string(&rollout_path)?;
+    let mut next_ordinal = existing.lines().count() as u64;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&rollout_path)?;
+    let mut append_monitor_notice =
+        |batch_id: &str, admission: serde_json::Value, hint: Option<&str>| -> Result<()> {
+            let mut payload = serde_json::json!({
+                "type": "thread_attention",
+                "threadId": thread.id,
+                "batchId": batch_id,
+                "origins": [{
+                    "kind": "monitor",
+                    "sourceRef": format!("{batch_id}/0"),
+                }],
+                "admission": admission,
+            });
+            if let Some(hint) = hint {
+                payload["presentationHint"] = serde_json::Value::String(hint.to_owned());
+            }
+            let line = serde_json::json!({
+                "timestamp": "2026-12-11T22:00:00.000Z",
+                "ordinal": next_ordinal,
+                "type": "event_msg",
+                "payload": payload,
+            });
+            next_ordinal += 1;
+            writeln!(file, "{line}")?;
+            Ok(())
+        };
+
+    for i in 0..80 {
+        append_monitor_notice(
+            &format!("batch:batch-mira-immediate-1-chatter-{i:03}"),
+            serde_json::json!({
+                "status": "accepted",
+                "delivery": "buffered",
+                "turnId": format!("old-chatter-{i:03}"),
+            }),
+            Some("chatter"),
+        )?;
+    }
+    for i in 0..40 {
+        append_monitor_notice(
+            &format!("batch:batch-mira-operator_burst-1-legacy-{i:03}"),
+            serde_json::json!({
+                "status": "accepted",
+                "delivery": "started",
+                "turnId": format!("legacy-turn-{i:03}"),
+            }),
+            None,
+        )?;
+    }
+    let direct_batch = "batch:batch-mira-immediate-1-00-direct-reply";
+    append_monitor_notice(
+        direct_batch,
+        serde_json::json!({
+            "status": "accepted",
+            "delivery": "buffered",
+            "turnId": "reply-turn",
+        }),
+        Some("directReply"),
+    )?;
+    let held_batch = "batch:batch-mira-immediate-1-01-unanswered";
+    append_monitor_notice(
+        held_batch,
+        serde_json::json!({
+            "status": "held",
+            "reason": "blockingRequest",
+        }),
+        None,
+    )?;
+    for i in 0..12 {
+        append_monitor_notice(
+            &format!("batch:batch-mira-immediate-1-newer-{i:02}"),
+            serde_json::json!({
+                "status": "accepted",
+                "delivery": "buffered",
+                "turnId": format!("newer-turn-{i:02}"),
+            }),
+            Some("chatter"),
+        )?;
+    }
+    file.flush()?;
+    drop(file);
+
+    // Cold restart & resume!
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let _: ThreadResumeResponse = timeout(
+        READ_TIMEOUT,
+        app.request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: thread.id.clone(),
+                ..Default::default()
+            },
+        }),
+    )
+    .await??;
+    let full_ledger: ThreadAttentionListResponse = timeout(
+        READ_TIMEOUT,
+        app.request(|request_id| ClientRequest::ThreadAttentionList {
+            request_id,
+            params: ThreadAttentionListParams {
+                thread_id: thread.id.clone(),
+            },
+        }),
+    )
+    .await??;
+    assert_eq!(
+        full_ledger.notices.len(),
+        135,
+        "startup condensation must NEVER acknowledge, clear, or drop any ledger receipt"
+    );
+
+    let methods = app.pending_notification_methods();
+    assert_eq!(
+        methods.iter().filter(|m| m.as_str() == "warning").count(),
+        1,
+        "expected exactly 1 condensed summary notice"
+    );
+    let replayed_count = methods
+        .iter()
+        .filter(|m| m.as_str() == "thread/attention")
+        .count();
+    assert_eq!(
+        replayed_count, 10,
+        "expected 8 recent monitor notices + 1 wrapped directReply + 1 held unanswered question, got {replayed_count}"
+    );
+
+    let summary: WarningNotification =
+        timeout(READ_TIMEOUT, app.read_notification("warning")).await??;
+    assert!(
+        summary
+            .message
+            .contains("125 earlier accepted notices omitted from startup view (84 chatter, 41 unhinted;"),
+        "summary must separate chatter vs legacy unhinted honestly: {}",
+        summary.message
+    );
+    assert!(
+        summary
+            .message
+            .contains("all 135 remain intact in the attention ledger"),
+        "unexpected summary message: {}",
+        summary.message
+    );
+
+    let mut replayed = Vec::with_capacity(replayed_count);
+    for _ in 0..replayed_count {
+        let notice: ThreadAttentionNotification =
+            timeout(READ_TIMEOUT, app.read_notification("thread/attention")).await??;
+        replayed.push(notice);
+    }
+    let replayed_ids: Vec<&str> = replayed.iter().map(|n| n.batch_id.as_str()).collect();
+    assert!(
+        replayed_ids.contains(&direct_batch),
+        "wrapped monitor directReply must survive newer chatter on resume: {replayed_ids:?}"
+    );
+    assert!(
+        replayed_ids.contains(&held_batch),
+        "held BlockingRequest unanswered question must remain visible: {replayed_ids:?}"
+    );
+    assert!(
+        replayed.iter().any(|n| {
+            n.batch_id == held_batch
+                && n.admission
+                    == ThreadAttentionResponse::Held {
+                        reason: ThreadAttentionHeldReason::BlockingRequest,
+                    }
+        }),
+        "held unanswered question status must remain intact"
+    );
+    assert!(
+        !replayed_ids.contains(&"batch:batch-mira-immediate-1-chatter-000"),
+        "old chatter must be omitted from startup replay: {replayed_ids:?}"
+    );
+    assert_eq!(
+        replayed_ids.last().copied(),
+        Some("batch:batch-mira-immediate-1-newer-11"),
+        "chronological order must place newest notice last: {replayed_ids:?}"
+    );
+
+    // Mixed-version retry 1: retry an old unhinted settled batch WITH a presentationHint.
+    // Must return settled receipt cleanly and must NOT overwrite the stored hint (None).
+    let legacy_batch = "batch:batch-mira-operator_burst-1-legacy-000";
+    let retry_add_hint: ThreadAttentionResponse = timeout(
+        READ_TIMEOUT,
+        app.request(|request_id| ClientRequest::ThreadAttention {
+            request_id,
+            params: ThreadAttentionParams {
+                thread_id: thread.id.clone(),
+                batch_id: legacy_batch.into(),
+                origins: vec![ThreadAttentionOrigin {
+                    kind: ThreadAttentionOriginKind::Monitor,
+                    source_ref: format!("{legacy_batch}/0"),
+                    sender: None,
+                }],
+                presentation_hint: Some(ThreadAttentionPresentationHint::DirectReply),
+            },
+        }),
+    )
+    .await??;
+    assert_eq!(
+        retry_add_hint,
+        ThreadAttentionResponse::Accepted {
+            delivery: ThreadAttentionDelivery::Started,
+            turn_id: Some("legacy-turn-000".into()),
+        }
+    );
+
+    // Mixed-version retry 2: retry a hinted settled batch WITHOUT a presentationHint.
+    // Must return settled receipt cleanly and must NOT clear the stored hint (DirectReply).
+    let retry_drop_hint: ThreadAttentionResponse = timeout(
+        READ_TIMEOUT,
+        app.request(|request_id| ClientRequest::ThreadAttention {
+            request_id,
+            params: ThreadAttentionParams {
+                thread_id: thread.id.clone(),
+                batch_id: direct_batch.into(),
+                origins: vec![ThreadAttentionOrigin {
+                    kind: ThreadAttentionOriginKind::Monitor,
+                    source_ref: format!("{direct_batch}/0"),
+                    sender: None,
+                }],
+                presentation_hint: None,
+            },
+        }),
+    )
+    .await??;
+    assert_eq!(
+        retry_drop_hint,
+        ThreadAttentionResponse::Accepted {
+            delivery: ThreadAttentionDelivery::Buffered,
+            turn_id: Some("reply-turn".into()),
+        }
+    );
+
+    // Verify neither mixed-version retry mutated the settled ledger receipts.
+    let ledger_after: ThreadAttentionListResponse = timeout(
+        READ_TIMEOUT,
+        app.request(|request_id| ClientRequest::ThreadAttentionList {
+            request_id,
+            params: ThreadAttentionListParams {
+                thread_id: thread.id.clone(),
+            },
+        }),
+    )
+    .await??;
+    assert_eq!(ledger_after.notices.len(), 135);
+    assert_eq!(
+        ledger_after
+            .notices
+            .iter()
+            .find(|n| n.batch_id == legacy_batch)
+            .unwrap()
+            .presentation_hint,
+        None,
+        "mixed-version retry must not overwrite settled unhinted receipt"
+    );
+    assert_eq!(
+        ledger_after
+            .notices
+            .iter()
+            .find(|n| n.batch_id == direct_batch)
+            .unwrap()
+            .presentation_hint,
+        Some(ThreadAttentionPresentationHint::DirectReply),
+        "mixed-version retry must not overwrite settled hinted receipt"
+    );
+
+    assert!(
+        timeout(READ_TIMEOUT, app.shutdown_gracefully())
+            .await??
+            .success()
+    );
     Ok(())
 }

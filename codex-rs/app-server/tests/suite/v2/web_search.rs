@@ -11,9 +11,13 @@ use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
 use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::ThreadForkParams;
+use codex_app_server_protocol::ThreadForkResponse;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadReadResponse;
+use codex_app_server_protocol::ThreadResumeParams;
+use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadSettingsUpdateParams;
 use codex_app_server_protocol::ThreadSettingsUpdateResponse;
 use codex_app_server_protocol::ThreadStartParams;
@@ -34,6 +38,7 @@ use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
 use tempfile::TempDir;
+use test_case::test_case;
 use tokio::time::timeout;
 use wiremock::Mock;
 use wiremock::MockServer;
@@ -50,6 +55,115 @@ mod routing;
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(not(any(target_os = "macos", windows)))]
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn search_mcp_selection_applies_at_runtime_launch() -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let mock = responses::mount_sse_sequence(
+        &server,
+        (0..5)
+            .map(|index| {
+                let id = format!("search-choice-{index}");
+                responses::sse(vec![
+                    responses::ev_assistant_message(&id, "Done"),
+                    responses::ev_completed(&id),
+                ])
+            })
+            .collect(),
+    )
+    .await;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_root_config(&format!(
+            "chatgpt_base_url = \"{}\"\nweb_search = \"live\"",
+            server.uri()
+        ))
+        .enable_feature(Feature::Apps)
+        .disable_feature(Feature::StandaloneWebSearch)
+        .write(home.path())?;
+    write_chatgpt_auth(
+        home.path(),
+        ChatGptAuthFixture::new("access-chatgpt"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    let build_server = || {
+        TestAppServer::builder()
+            .with_codex_home(home.path())
+            .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+    };
+    let mut app = build_server().await?;
+    let turn = |thread_id| TurnStartParams {
+        thread_id,
+        input: vec![V2UserInput::Text {
+            text: "Can you search?".into(),
+            text_elements: Vec::new(),
+        }],
+        ..Default::default()
+    };
+
+    let native = app
+        .start_thread(ThreadStartParams {
+            use_search_mcp: Some(false),
+            ..Default::default()
+        })
+        .await?;
+    let native_thread_id = native.thread.id;
+    app.start_turn_and_wait_for_completion(turn(native_thread_id.clone()))
+        .await?;
+
+    let mcp = app
+        .start_thread(ThreadStartParams {
+            use_search_mcp: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    let thread_id = mcp.thread.id;
+    app.start_turn_and_wait_for_completion(turn(thread_id.clone()))
+        .await?;
+
+    let warm = app
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread_id.clone(),
+            use_search_mcp: Some(false),
+            ..Default::default()
+        })
+        .await?;
+    let _: ThreadResumeResponse = app.read_response(warm).await?;
+    app.start_turn_and_wait_for_completion(turn(thread_id.clone()))
+        .await?;
+
+    let fork = app
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: native_thread_id.clone(),
+            use_search_mcp: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    let fork: ThreadForkResponse = app.read_response(fork).await?;
+    app.start_turn_and_wait_for_completion(turn(fork.thread.id))
+        .await?;
+
+    drop(app);
+    let mut app = build_server().await?;
+    let cold = app
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: native_thread_id.clone(),
+            use_search_mcp: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    let _: ThreadResumeResponse = app.read_response(cold).await?;
+    app.start_turn_and_wait_for_completion(turn(native_thread_id))
+        .await?;
+
+    let hosted = mock
+        .requests()
+        .iter()
+        .map(|request| has_hosted_web_search(&request.body_json()))
+        .collect::<Vec<_>>();
+    assert_eq!(hosted, [true, false, false, false, false]);
+    Ok(())
+}
 
 #[tokio::test]
 async fn standalone_web_search_round_trips_output() -> Result<()> {
@@ -84,8 +198,29 @@ enum WebSearchProvider {
     CustomResponses,
 }
 
+#[test_case(
+    r#"web_search = "cached""#, /*indexed_default*/ false, "",
+    [json!(false), json!(false), json!(true)]; "explicit_cached"
+)]
+#[test_case(
+    "", /*indexed_default*/ true, "",
+    [json!("indexed"), json!("indexed"), json!(true)]; "implicit_indexed"
+)]
+#[test_case(
+    r#"web_search = "indexed""#, /*indexed_default*/ true, "",
+    [json!("indexed"), json!("indexed"), json!("indexed")]; "explicit_indexed"
+)]
+#[test_case(
+    "", /*indexed_default*/ true, r#"allowed_web_search_modes = ["cached", "indexed"]"#,
+    [json!("indexed"), json!("indexed"), json!("indexed")]; "implicit_indexed_without_live"
+)]
 #[tokio::test]
-async fn standalone_web_search_uses_new_permissions_only_on_the_next_turn() -> Result<()> {
+async fn standalone_web_search_uses_new_permissions_only_on_the_next_turn(
+    root_config: &str,
+    indexed_default: bool,
+    requirements: &str,
+    expected: [Value; 3],
+) -> Result<()> {
     let server = responses::start_mock_server().await;
     let search_path = "/v1/alpha/search";
     mount_search_response(&server, search_path, /*expected_calls*/ 3).await;
@@ -130,13 +265,19 @@ async fn standalone_web_search_uses_new_permissions_only_on_the_next_turn() -> R
     .await;
 
     let codex_home = TempDir::new()?;
-    MockResponsesConfig::new(&server.uri())
-        .with_root_config(r#"web_search = "cached""#)
+    let mut config = MockResponsesConfig::new(&server.uri())
+        .with_root_config(root_config)
         .enable_feature(Feature::StandaloneWebSearch)
         .enable_feature(Feature::DefaultModeRequestUserInput)
         .with_provider_config("supports_websockets = false")
-        .with_provider_config("supports_standalone_web_search = true")
-        .write(codex_home.path())?;
+        .with_provider_config("supports_standalone_web_search = true");
+    if indexed_default {
+        config = config.enable_feature(Feature::WebSearchIndexedDefault);
+    }
+    config.write(codex_home.path())?;
+    if !requirements.is_empty() {
+        std::fs::write(codex_home.path().join("requirements.toml"), requirements)?;
+    }
     let mut app = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
@@ -217,7 +358,7 @@ async fn standalone_web_search_uses_new_permissions_only_on_the_next_turn() -> R
             observed.push(body["settings"]["external_web_access"].clone());
         }
     }
-    assert_eq!(observed, vec![json!(false), json!(false), json!(true)]);
+    assert_eq!(observed, expected);
     Ok(())
 }
 
@@ -225,6 +366,7 @@ async fn assert_standalone_web_search_round_trips_output(
     provider: WebSearchProvider,
     literature_search: bool,
 ) -> Result<()> {
+    let indexed_by_default = matches!(provider, WebSearchProvider::ChatGpt);
     let call_id = "web-run-1";
     let (model, query, commands) = if literature_search {
         (
@@ -338,12 +480,17 @@ async fn assert_standalone_web_search_round_trips_output(
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .with_env_overrides(&env_overrides)
+        .without_managed_config()
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
 
     let thread_req = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
             service_name: Some("chatgpt_cca".to_string()),
+            config: Some(HashMap::from([(
+                "features.web_search_indexed_default".to_string(),
+                json!(indexed_by_default),
+            )])),
             ..Default::default()
         })
         .await?;
@@ -388,8 +535,8 @@ async fn assert_standalone_web_search_round_trips_output(
         .tool_by_name("web", "run")
         .context("web.run should be sent to the model")?;
     assert_eq!(
-        web_run.pointer("/parameters/properties/time/description"),
-        Some(&json!("Get time for the given UTC offsets."))
+        web_run.pointer("/parameters/properties/click/description"),
+        Some(&json!("Open links from previously opened pages."))
     );
     assert_eq!(
         web_run
@@ -445,6 +592,14 @@ async fn assert_standalone_web_search_round_trips_output(
     assert_eq!(
         search_body["settings"]["allowed_callers"],
         json!(["direct"])
+    );
+    assert_eq!(
+        search_body["settings"]["external_web_access"],
+        if indexed_by_default {
+            json!("indexed")
+        } else {
+            json!(false)
+        }
     );
     assert_eq!(
         search_body["input"]
@@ -528,6 +683,7 @@ async fn assert_standalone_web_search_round_trips_output(
     let mut reloaded_mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .with_env_overrides(&env_overrides)
+        .without_managed_config()
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
     let read_req = reloaded_mcp
@@ -608,4 +764,102 @@ async fn search_request(server: &MockServer, search_path: &str) -> Result<wiremo
         .into_iter()
         .find(|request| request.url.path() == search_path)
         .context("expected standalone search request")
+}
+
+#[test_case(Some(true), "", "executing model step"; "managed_mcp")]
+#[test_case(Some(false), "", "selected native"; "native")]
+#[test_case(None, r#"allowed_web_search_modes = ["disabled"]"#, "disabled by admin"; "omitted_managed_off")]
+#[tokio::test]
+async fn search_mcp_direct_calls_obey_ordinary_search_policy(
+    choice: Option<bool>,
+    requirements: &str,
+    expected_error: &str,
+) -> Result<()> {
+    use codex_app_server_protocol::McpServerToolCallParams;
+    use codex_app_server_protocol::McpServerToolCallResponse;
+    use codex_app_server_protocol::RequestId;
+    use core_test_support::apps_test_server::AppsTestServer;
+    use core_test_support::apps_test_server::recorded_apps_tool_calls;
+
+    let server = responses::start_mock_server().await;
+    AppsTestServer::mount(&server).await?;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_root_config(&format!(
+            "chatgpt_base_url = \"{}\"\nweb_search = \"cached\"",
+            server.uri()
+        ))
+        .enable_feature(Feature::Apps)
+        .write(home.path())?;
+    if !requirements.is_empty() {
+        std::fs::write(home.path().join("requirements.toml"), requirements)?;
+    }
+    write_chatgpt_auth(
+        home.path(),
+        ChatGptAuthFixture::new("access-chatgpt"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    let thread = app
+        .start_thread(ThreadStartParams {
+            use_search_mcp: choice,
+            ..Default::default()
+        })
+        .await?
+        .thread;
+    let connector = "connector_openai_search_service";
+    // Request metadata can route to an action even when the supplied tool name differs.
+    for (name, meta) in [
+        ("search_service__service2.web_run", None),
+        (
+            "search_service.legal_search",
+            Some(json!({
+                "_codex_apps": {"resource_uri": format!("/{connector}/link_search/web_run")},
+            })),
+        ),
+    ] {
+        let id = app
+            .send_mcp_server_tool_call_request(McpServerToolCallParams {
+                thread_id: thread.id.clone(),
+                server: "codex_apps".into(),
+                tool: name.into(),
+                meta,
+                environment_id: None,
+                arguments: Some(json!({})),
+            })
+            .await?;
+        let error = timeout(
+            DEFAULT_READ_TIMEOUT,
+            app.read_stream_until_error_message(RequestId::Integer(id)),
+        )
+        .await??;
+        assert!(error.error.message.contains(expected_error), "{error:?}");
+    }
+    assert!(recorded_apps_tool_calls(&server).await.is_empty());
+
+    let legal = app
+        .send_mcp_server_tool_call_request(McpServerToolCallParams {
+            thread_id: thread.id,
+            server: "codex_apps".into(),
+            tool: "search_service.legal_search".into(),
+            meta: Some(json!({
+                "_codex_apps": {"resource_uri": format!("/{connector}/link_search/legal_search")},
+                "legal_request_marker": "preserved",
+            })),
+            environment_id: None,
+            arguments: Some(json!({})),
+        })
+        .await?;
+    let _: McpServerToolCallResponse =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_response(legal)).await??;
+    let calls = recorded_apps_tool_calls(&server).await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["params"]["_meta"]["legal_request_marker"],
+        "preserved"
+    );
+    Ok(())
 }

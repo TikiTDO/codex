@@ -22,6 +22,7 @@ use crate::context::ModelSwitchInstructions;
 use crate::context::is_guardian_context_message;
 use crate::context::world_state::PersistentModeState;
 use crate::context::world_state::WorldState;
+use crate::context::world_state::WorldStateSection;
 use crate::context::world_state::WorldStateSnapshot;
 use crate::context::world_state::WorldStateUpdate;
 use crate::context_manager::normalize;
@@ -39,8 +40,10 @@ use codex_attachment_store::AttachmentStore;
 use codex_context_fragments::set_annotated_content;
 use codex_context_fragments::to_annotated_content;
 use codex_extension_api::ConversationHistorySnapshot;
+use codex_guardian_context::AudioTranscript;
 use codex_guardian_context::ContextBudgeting;
 use codex_guardian_context::SectionHistory;
+use codex_guardian_context::SectionHistoryItem;
 use codex_guardian_context::TranscriptHistory;
 use codex_history::CodexHarnessMetadata;
 use codex_history::GuardianHistoryCheckpoint;
@@ -69,10 +72,10 @@ use codex_protocol::openai_models::InputModality;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TokenUsageInfo;
-use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::WorldStateItem;
 use codex_thread_context_ids::ThreadContextIds;
+use codex_utils_audio::estimate_inline_audio_context_tokens;
 use codex_utils_audio::estimate_tool_audio_tokens;
 use codex_utils_cache::BlockingLruCache;
 use codex_utils_cache::sha1_digest;
@@ -91,6 +94,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -104,9 +108,28 @@ fn next_guardian_review_context_revision() -> u64 {
     GUARDIAN_REVIEW_CONTEXT_REVISION.fetch_add(/*val*/ 1, Ordering::Relaxed)
 }
 
+/// Only the committed live history reports changes; speculative clones stay silent.
+#[derive(Default)]
+struct LiveGuardianEvidenceChanges(Weak<crate::context::GuardianReviewEvidence>);
+
+impl Clone for LiveGuardianEvidenceChanges {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl LiveGuardianEvidenceChanges {
+    fn notify(&self) {
+        if let Some(evidence) = self.0.upgrade() {
+            evidence.changes.notify();
+        }
+    }
+}
+
 /// Transcript of thread history
 #[derive(Clone)]
 pub(crate) struct ContextManager {
+    guardian_evidence_changes: LiveGuardianEvidenceChanges,
     context_ids: ThreadContextIds,
     sampling: super::sampling::SamplingProgress,
     /// Inclusive sequence cutoff for calls that may still be running in the fork source.
@@ -200,6 +223,7 @@ struct SharedConversationHistory {
     items: Arc<Vec<ResponseItemEnvelope>>,
     review_history: Option<TranscriptHistory>,
     retained_context: Arc<RetainedContext>,
+    rejected_audio_file_ids: Arc<BTreeSet<String>>,
     guardian_review_mode: GuardianContextMode,
     guardian_include_additional_context: bool,
     history_version: u64,
@@ -232,26 +256,25 @@ impl ConversationHistorySnapshot for SharedConversationHistory {
     }
 
     fn review_items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        Box::new(self.review_items_with_sources().map(|(item, _)| item))
+        Box::new(self.review_items_with_sources().map(|(item, _, _)| item))
     }
 
     fn review_items_with_sources(
         &self,
-    ) -> Box<dyn Iterator<Item = (&ResponseItem, Option<&codex_history::RetainedSource>)> + Send + '_>
-    {
+    ) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
         if self.guardian_review_mode != GuardianContextMode::ThreadOwned {
-            let items = self.review_history.as_ref().map_or_else(
-                || self.items(),
-                |history| {
-                    Box::new(
-                        history
-                            .reviewable_items()
-                            .filter(|item| self.allows_additional_context(item))
-                            .map(|item| &item.item),
-                    )
-                },
+            if let Some(history) = &self.review_history {
+                return Box::new(
+                    history
+                        .reviewable_items()
+                        .filter(|item| self.allows_additional_context(item))
+                        .map(|item| (&item.item, None, item.metadata.as_ref())),
+                );
+            }
+            return Box::new(
+                self.items_with_sources()
+                    .map(|(item, _, metadata)| (item, None, metadata)),
             );
-            return Box::new(items.map(|item| (item, None)));
         }
         Box::new(self.items_with_sources())
     }
@@ -278,8 +301,100 @@ impl ConversationHistorySnapshot for SharedConversationHistory {
         self.guardian_review_context_revision
     }
 
+    fn audio_transcripts_for<'a>(
+        &'a self,
+        item: &'a ResponseItem,
+        metadata: Option<&'a CodexHarnessMetadata>,
+    ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
+        let Some(metadata) = metadata.filter(|meta| {
+            !meta.file_audio_transcripts.is_empty()
+                || !meta.inline_audio_transcripts.is_empty()
+                || !meta.omitted_tool_audio_transcripts.is_empty()
+        }) else {
+            return Box::new(std::iter::empty());
+        };
+        let is_tool_output = matches!(
+            item,
+            ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. }
+        );
+        let mut seen_tool_files = BTreeSet::new();
+        let mut reported_omission = false;
+        let mut inline = metadata.inline_audio_transcripts.iter();
+        Box::new(item.audio_references().filter_map(move |audio| {
+            let text = match audio {
+                AudioReference::Inline { .. } => {
+                    let text = inline.next()?.as_deref();
+                    // Standalone outputs can retain a recording without a cache hit.
+                    // Consume its positional slot without reporting a budget omission.
+                    if text.is_none()
+                        && matches!(item, ResponseItem::FunctionCallOutput { call_id: None, .. })
+                    {
+                        return None;
+                    }
+                    text
+                }
+                AudioReference::File { file_id } => {
+                    if self.rejected_audio_file_ids.contains(file_id)
+                        || (is_tool_output && !seen_tool_files.insert(file_id))
+                    {
+                        return None;
+                    }
+                    if !is_tool_output {
+                        metadata
+                            .file_audio_transcripts
+                            .get(file_id)
+                            .map(AsRef::as_ref)
+                    } else if metadata.omitted_tool_audio_transcripts.contains(file_id) {
+                        None
+                    } else {
+                        Some(metadata.file_audio_transcripts.get(file_id)?.as_ref())
+                    }
+                }
+            };
+            if text.is_none() && std::mem::replace(&mut reported_omission, true) {
+                return None;
+            }
+            match item {
+                ResponseItem::Message { role, .. } if role == "user" => {
+                    let turn_id = item.turn_id()?;
+                    Some(match text {
+                        Some(text) => AudioTranscript::UserInput { turn_id, text },
+                        None => AudioTranscript::UnavailableUserInput { turn_id },
+                    })
+                }
+                ResponseItem::FunctionCallOutput {
+                    call_id: Some(call_id),
+                    ..
+                }
+                | ResponseItem::CustomToolCallOutput { call_id, .. } => {
+                    Some(AudioTranscript::ToolOutput { call_id, text })
+                }
+                ResponseItem::FunctionCallOutput {
+                    call_id: None,
+                    name: Some(tool_name),
+                    namespace,
+                    ..
+                } => Some(AudioTranscript::StandaloneToolOutput {
+                    namespace: namespace.as_deref(),
+                    tool_name,
+                    text,
+                }),
+                _ => None,
+            }
+        }))
+    }
+
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        Box::new(self.items_with_sources().map(|(item, _)| item))
+        Box::new(self.items_with_sources().map(|(item, _, _)| item))
+    }
+
+    fn items_with_metadata(
+        &self,
+    ) -> Box<dyn Iterator<Item = (&ResponseItem, Option<&CodexHarnessMetadata>)> + Send + '_> {
+        Box::new(
+            self.items_with_sources()
+                .map(|(item, _, metadata)| (item, metadata)),
+        )
     }
 }
 
@@ -292,10 +407,7 @@ impl SharedConversationHistory {
                 .is_some_and(|metadata| metadata.additional_context_tool_output)
     }
 
-    fn items_with_sources(
-        &self,
-    ) -> impl Iterator<Item = (&ResponseItem, Option<&codex_history::RetainedSource>)> + Send + '_
-    {
+    fn items_with_sources(&self) -> impl Iterator<Item = SectionHistoryItem<'_>> + Send + '_ {
         self.items
             .iter()
             .filter(|envelope| self.allows_additional_context(envelope))
@@ -308,6 +420,7 @@ impl SharedConversationHistory {
                         .metadata
                         .as_ref()
                         .and_then(|metadata| metadata.retained_source.as_ref()),
+                    envelope.metadata.as_ref(),
                 )
             })
     }
@@ -330,6 +443,7 @@ impl ContextManager {
 
     pub(crate) fn new(context_ids: ThreadContextIds, retention: Option<MessageRetention>) -> Self {
         Self {
+            guardian_evidence_changes: LiveGuardianEvidenceChanges::default(),
             context_ids,
             sampling: Default::default(),
             restored_through_sequence: 0,
@@ -355,11 +469,26 @@ impl ContextManager {
         }
     }
 
+    pub(crate) fn attach_guardian_evidence_changes(
+        &mut self,
+        evidence: Weak<crate::context::GuardianReviewEvidence>,
+    ) {
+        self.guardian_evidence_changes.0 = evidence;
+    }
+
+    pub(crate) fn guardian_revisions(&self) -> (u64, u64) {
+        (
+            self.user_message_revision,
+            self.guardian_review_context_revision,
+        )
+    }
+
     pub(crate) fn conversation_history_snapshot(&self) -> Arc<dyn ConversationHistorySnapshot> {
         Arc::new(SharedConversationHistory {
             items: Arc::clone(&self.items),
             review_history: self.review_history.clone(),
             retained_context: Arc::clone(&self.retained_context),
+            rejected_audio_file_ids: Arc::clone(&self.rejected_audio_file_ids),
             guardian_review_mode: self.guardian_review_mode,
             guardian_include_additional_context: self.guardian_include_additional_context,
             history_version: self.history_version,
@@ -422,6 +551,7 @@ impl ContextManager {
                 self.guardian_review_context_revision = next_guardian_review_context_revision();
             }
         }
+        self.guardian_evidence_changes.notify();
         true
     }
 
@@ -450,6 +580,7 @@ impl ContextManager {
         // a partial model window into a legacy fallback. Migrating checkpoints keep a backup
         // and can expose retained facts independently of which transcript review uses.
         let requires_parent_context = checkpoint.is_none()
+            && self.guardian_review_mode != GuardianContextMode::Independent
             && retained_context.is_some_and(|context| {
                 !context.verified_answers_complete()
                     || context.ordered_entries().any(|(_, entry)| match entry {
@@ -587,7 +718,28 @@ impl ContextManager {
     }
 
     pub(crate) fn reference_context_item(&self) -> Option<TurnContextItem> {
-        self.reference_context_item.clone()
+        self.reference_context_item_ref().cloned()
+    }
+
+    pub(crate) fn reference_context_item_ref(&self) -> Option<&TurnContextItem> {
+        self.reference_context_item.as_ref()
+    }
+
+    pub(crate) fn render_input_world_state(
+        &self,
+        section: impl WorldStateSection,
+    ) -> (
+        WorldStateSnapshot,
+        Vec<WorldStateUpdate>,
+        Option<WorldStateItem>,
+    ) {
+        let (snapshot, updates) = WorldState::render_section(
+            section,
+            self.world_state_baseline.as_ref(),
+            self.raw_items(),
+        );
+        let rollout_item = self.world_state_item(&snapshot);
+        (snapshot, updates, rollout_item)
     }
 
     pub(crate) fn render_step_world_state(
@@ -598,8 +750,11 @@ impl ContextManager {
         Vec<WorldStateUpdate>,
         Option<WorldStateItem>,
     ) {
-        let (snapshot, fragments) =
+        let (mut snapshot, fragments) =
             world_state.render_history_diff(self.world_state_baseline.as_ref(), self.raw_items());
+        if let Some(previous) = &self.world_state_baseline {
+            snapshot.retain_input_context(previous);
+        }
         let rollout_item = self.world_state_item(&snapshot);
         (snapshot, fragments, rollout_item)
     }
@@ -617,6 +772,10 @@ impl ContextManager {
 
     pub(crate) fn set_world_state_baseline(&mut self, snapshot: WorldStateSnapshot) {
         self.world_state_baseline = Some(snapshot);
+    }
+
+    pub(crate) fn world_state_baseline(&self) -> Option<&WorldStateSnapshot> {
+        self.world_state_baseline.as_ref()
     }
 
     pub(crate) fn world_state_checkpoint(&self) -> Option<WorldStateItem> {
@@ -788,6 +947,7 @@ impl ContextManager {
             self.last_model_output_item_count = Some(self.items.len() + 1);
         }
         Arc::make_mut(&mut self.items).push(processed);
+        self.guardian_evidence_changes.notify();
         source
     }
 
@@ -854,14 +1014,6 @@ impl ContextManager {
         &self.items
     }
 
-    /// Apply the durable failed-turn record without rewriting retained user history.
-    pub(crate) fn record_rejected_file_audio(&mut self, event: &TurnCompleteEvent) {
-        let Some(error) = &event.error else {
-            return;
-        };
-        self.extend_rejected_audio_file_ids(error.rejected_audio_file_ids.iter().cloned());
-    }
-
     pub(crate) fn extend_rejected_audio_file_ids(&mut self, ids: impl IntoIterator<Item = String>) {
         let mut ids = ids.into_iter().peekable();
         if ids.peek().is_none() {
@@ -871,8 +1023,12 @@ impl ContextManager {
         let previous_len = rejected.len();
         rejected.extend(ids);
         if rejected.len() != previous_len {
+            if let Some(review_history) = &mut self.review_history {
+                review_history.invalidate_projection();
+            }
             self.history_version = self.history_version.saturating_add(1);
             self.guardian_review_context_revision = next_guardian_review_context_revision();
+            self.guardian_evidence_changes.notify();
         }
     }
 
@@ -984,6 +1140,14 @@ impl ContextManager {
         (removed_count, removed_bytes)
     }
 
+    /// Appends and late duration lookups can change an audio plan without
+    /// advancing the rewrite generation. Both buffers are copy-on-write.
+    pub(crate) fn same_audio_input(&self, snapshot: &Self) -> bool {
+        self.history_version == snapshot.history_version
+            && Arc::ptr_eq(&self.items, &snapshot.items)
+            && Arc::ptr_eq(&self.file_audio_durations, &snapshot.file_audio_durations)
+    }
+
     pub(crate) fn history_version(&self) -> u64 {
         self.history_version
     }
@@ -1072,6 +1236,7 @@ impl ContextManager {
         self.history_version = self.history_version.saturating_add(1);
         self.reset_version = self.history_version;
         self.world_state_baseline = None;
+        self.guardian_evidence_changes.notify();
     }
 
     /// Returns whether compaction changed Guardian's evidence policy, invalidating older reviews.
@@ -1116,6 +1281,7 @@ impl ContextManager {
             self.reset_version = self.history_version;
         }
         self.world_state_baseline = None;
+        self.guardian_evidence_changes.notify();
         promoted
     }
 
@@ -1748,7 +1914,7 @@ fn estimate_audio_reference_bytes(
     audio_durations: &FileAudioDurations,
 ) -> i64 {
     let tokens = match audio {
-        AudioReference::Inline { .. } => estimate_tool_audio_tokens(audio),
+        AudioReference::Inline { audio_url } => estimate_inline_audio_context_tokens(audio_url),
         AudioReference::File { file_id } => audio_durations.tokens(file_id),
     };
     i64::try_from(approx_bytes_for_tokens(tokens)).unwrap_or(i64::MAX)

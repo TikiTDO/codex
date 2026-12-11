@@ -69,15 +69,16 @@ pub fn reduce_attention_receipts(
         if let Some(previous) = result.get(&notice.batch_id) {
             if previous.origins != notice.origins
                 || (matches!(previous.admission, ThreadAttentionResponse::Accepted { .. })
-                    && previous != &notice)
+                    && !previous.same_canonical_receipt(&notice))
             {
                 return Err(AttentionError::Unavailable(
                     "contradictory canonical receipt binding".into(),
                 ));
             }
-            // A preserved copy does not introduce another transition. Validate
-            // its binding first, then skip before cross-batch quarantine.
-            if previous == &notice {
+            // A preserved copy or mixed-version replay with a different optional
+            // presentation hint does not introduce another transition and must
+            // not overwrite the settled receipt.
+            if previous.same_canonical_receipt(&notice) {
                 continue;
             }
         }
@@ -136,7 +137,42 @@ mod tests {
                     ThreadAttentionHeldReason::BlockingRequest
                 },
             },
+            presentation_hint: None,
         }
+    }
+
+    #[test]
+    fn canonical_attention_reducer_allows_mixed_version_presentation_hint_without_overwriting_settled_receipt()
+    {
+        use codex_protocol::attention::ThreadAttentionDelivery;
+        use codex_protocol::attention::ThreadAttentionPresentationHint;
+
+        let id = ThreadId::new();
+        let mut settled = notice(id, "batch-mixed", false);
+        settled.admission = ThreadAttentionResponse::Accepted {
+            delivery: ThreadAttentionDelivery::Buffered,
+            turn_id: Some("turn-1".into()),
+        };
+        settled.presentation_hint = None;
+
+        let mut replayed_with_hint = settled.clone();
+        replayed_with_hint.presentation_hint = Some(ThreadAttentionPresentationHint::DirectReply);
+
+        let reduced = reduce_attention_receipts(id, vec![settled.clone(), replayed_with_hint])
+            .expect("mixed-version presentation_hint must not break receipt binding");
+        assert_eq!(reduced["batch-mixed"], settled);
+
+        let mut hinted_settled = settled.clone();
+        hinted_settled.batch_id = "batch-mixed-2".into();
+        hinted_settled.origins[0].source_ref = "shared:y".into();
+        hinted_settled.presentation_hint = Some(ThreadAttentionPresentationHint::DirectReply);
+        let mut replayed_without_hint = hinted_settled.clone();
+        replayed_without_hint.presentation_hint = None;
+
+        let reduced2 =
+            reduce_attention_receipts(id, vec![hinted_settled.clone(), replayed_without_hint])
+                .expect("removing optional hint on replay must not break receipt binding");
+        assert_eq!(reduced2["batch-mixed-2"], hinted_settled);
     }
 
     #[test]

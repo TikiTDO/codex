@@ -57,6 +57,7 @@ fn params(
         thread_id: id,
         extra_config: None,
         forked_from_id: None,
+        last_inherited_turn_id: None,
         parent_thread_id: None,
         source: SessionSource::Exec,
         thread_source: None,
@@ -125,6 +126,7 @@ async fn create_child(
 fn start(id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
         turn_id: id.into(),
+        client_turn_id: None,
         turn_attribution: None,
         root_turn_id: None,
         trace_id: None,
@@ -136,6 +138,7 @@ fn start(id: &str) -> RolloutItem {
 fn complete(id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
         turn_id: id.into(),
+        client_turn_id: None,
         root_turn_id: None,
         last_agent_message: None,
         error: None,
@@ -550,6 +553,7 @@ async fn canonical_attention_presentation_revert_keeps_lifetime_not_removed_turn
         admission: ThreadAttentionResponse::Held {
             reason: ThreadAttentionHeldReason::AdmissionUncertain,
         },
+        presentation_hint: None,
     };
     append(
         &store,
@@ -764,6 +768,7 @@ async fn canonical_attention_presentation_attached_scope_excludes_ancestor_same_
                 codex_protocol::protocol::TurnAbortedEvent {
                     root_turn_id: None,
                     turn_id: Some("parent-running".into()),
+                    client_turn_id: None,
                     reason: codex_protocol::protocol::TurnAbortReason::Interrupted,
                     error: None,
                     started_at: Some(10),

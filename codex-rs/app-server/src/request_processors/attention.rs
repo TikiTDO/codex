@@ -46,6 +46,7 @@ impl TurnRequestProcessor {
             admission: ThreadAttentionResponse::Held {
                 reason: ThreadAttentionHeldReason::AdmissionUncertain,
             },
+            presentation_hint: params.presentation_hint,
         };
         let admission = thread
             .submit_attention(notice, blocking_request)
