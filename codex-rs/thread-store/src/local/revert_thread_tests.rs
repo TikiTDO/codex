@@ -463,6 +463,7 @@ async fn canonical_attention_revert_cold_resume_refuses_receipts_and_keeps_foreg
             admission: codex_protocol::attention::ThreadAttentionResponse::Held {
                 reason: codex_protocol::attention::ThreadAttentionHeldReason::AdmissionUncertain,
             },
+            presentation_hint: None,
         },
     ));
     store
@@ -585,6 +586,7 @@ fn preservation_notices(
         admission: ThreadAttentionResponse::Held {
             reason: ThreadAttentionHeldReason::BlockingRequest,
         },
+        presentation_hint: None,
     };
     let mut admitted = held.clone();
     admitted.batch_id = "a-admitted".into();

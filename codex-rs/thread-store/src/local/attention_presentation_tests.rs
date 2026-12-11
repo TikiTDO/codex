@@ -553,6 +553,7 @@ async fn canonical_attention_presentation_revert_keeps_lifetime_not_removed_turn
         admission: ThreadAttentionResponse::Held {
             reason: ThreadAttentionHeldReason::AdmissionUncertain,
         },
+        presentation_hint: None,
     };
     append(
         &store,

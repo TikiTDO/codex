@@ -184,6 +184,7 @@ async fn quiet_attention_preserves_blocking_waiters_and_does_not_signal_steer() 
                 admission: codex_protocol::attention::ThreadAttentionResponse::Held {
                     reason: ThreadAttentionHeldReason::AdmissionUncertain,
                 },
+                presentation_hint: None,
             },
         )
     };

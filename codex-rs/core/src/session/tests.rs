@@ -13704,6 +13704,7 @@ fn canonical_attention_request(
         admission: ThreadAttentionResponse::Held {
             reason: ThreadAttentionHeldReason::AdmissionUncertain,
         },
+        presentation_hint: None,
     };
     let mut request = codex_protocol::turn_input::TurnInputRequest::new(
         codex_protocol::turn_input::TurnInput::ResponseItem(crate::attention::notification_item(

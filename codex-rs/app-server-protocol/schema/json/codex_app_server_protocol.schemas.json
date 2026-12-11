@@ -23993,6 +23993,16 @@
             },
             "type": "array"
           },
+          "presentationHint": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ThreadAttentionPresentationHint"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "threadId": {
             "type": "string"
           }
@@ -24053,6 +24063,17 @@
             },
             "type": "array"
           },
+          "presentationHint": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ThreadAttentionPresentationHint"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional, receipt-neutral presentation hint from the caller's routing policy."
+          },
           "threadId": {
             "type": "string"
           }
@@ -24064,6 +24085,14 @@
         ],
         "title": "ThreadAttentionParams",
         "type": "object"
+      },
+      "ThreadAttentionPresentationHint": {
+        "description": "Optional, receipt-neutral presentation hint supplied by the caller's routing policy. Absence means unknown/unclassified, never chatter. Never alters source binding or quarantine.",
+        "enum": [
+          "directReply",
+          "chatter"
+        ],
+        "type": "string"
       },
       "ThreadAttentionResponse": {
         "$schema": "http://json-schema.org/draft-07/schema#",

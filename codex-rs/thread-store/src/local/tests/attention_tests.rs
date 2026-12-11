@@ -19,6 +19,7 @@ fn notice(thread_id: ThreadId) -> RolloutItem {
         admission: ThreadAttentionResponse::Held {
             reason: ThreadAttentionHeldReason::AdmissionUncertain,
         },
+        presentation_hint: None,
     }))
 }
 

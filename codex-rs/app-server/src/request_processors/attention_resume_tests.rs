@@ -78,129 +78,130 @@ fn quiet_attention_resume_join_refuses_wrong_source_and_foreign_marker() {
     );
 }
 
-fn sample_notice(
+fn sample_monitor_notice(
     thread_id: &str,
     batch_id: &str,
-    kind: codex_app_server_protocol::ThreadAttentionOriginKind,
-    sender: Option<&str>,
     admission: codex_app_server_protocol::ThreadAttentionResponse,
+    presentation_hint: Option<codex_app_server_protocol::ThreadAttentionPresentationHint>,
 ) -> codex_app_server_protocol::ThreadAttentionNotification {
     codex_app_server_protocol::ThreadAttentionNotification {
         thread_id: thread_id.to_owned(),
         batch_id: batch_id.to_owned(),
         origins: vec![codex_app_server_protocol::ThreadAttentionOrigin {
-            kind,
-            source_ref: format!("ref:{batch_id}"),
-            sender: sender.map(str::to_owned),
+            kind: codex_app_server_protocol::ThreadAttentionOriginKind::Monitor,
+            source_ref: format!("{batch_id}/0"),
+            sender: None,
         }],
         admission,
+        presentation_hint,
     }
 }
 
 #[test]
 fn select_attention_notices_keeps_small_history_losslessly() {
     use codex_app_server_protocol::ThreadAttentionDelivery;
-    use codex_app_server_protocol::ThreadAttentionOriginKind;
     use codex_app_server_protocol::ThreadAttentionResponse;
 
     let notices = (0..RESUME_ATTENTION_RECENT_LIMIT)
         .map(|i| {
-            sample_notice(
+            sample_monitor_notice(
                 "thread-1",
-                &format!("batch-{i}"),
-                ThreadAttentionOriginKind::Monitor,
-                None,
+                &format!("batch:batch-mira-immediate-1-{i}"),
                 ThreadAttentionResponse::Accepted {
                     delivery: ThreadAttentionDelivery::Buffered,
                     turn_id: Some(format!("turn-{i}")),
                 },
+                None,
             )
         })
         .collect::<Vec<_>>();
     let selection = select_attention_notices_for_resume(notices.clone(), None);
-    assert_eq!(selection.omitted_accepted_count, 0);
+    assert_eq!(selection.omitted_total(), 0);
+    assert_eq!(selection.summary_message(), None);
     assert_eq!(selection.total_ledger_count, notices.len());
     assert_eq!(selection.notices, notices);
 }
 
 #[test]
-fn select_attention_notices_condenses_old_chatter_while_preserving_held_active_and_direct_replies() {
+fn select_attention_notices_handles_wrapped_monitor_direct_chatter_and_unhinted_honestly() {
     use codex_app_server_protocol::ThreadAttentionDelivery;
     use codex_app_server_protocol::ThreadAttentionHeldReason;
-    use codex_app_server_protocol::ThreadAttentionOriginKind;
+    use codex_app_server_protocol::ThreadAttentionPresentationHint;
     use codex_app_server_protocol::ThreadAttentionResponse;
 
     let mut notices = Vec::new();
-    // 200 old monitor/periodic chatter notices
-    for i in 0..200 {
-        notices.push(sample_notice(
+    // 100 old wrapped monitor chatter batches
+    for i in 0..100 {
+        notices.push(sample_monitor_notice(
             "thread-1",
-            &format!("zz-old-{i:04}"),
-            if i % 2 == 0 {
-                ThreadAttentionOriginKind::Monitor
-            } else {
-                ThreadAttentionOriginKind::Periodic
-            },
-            None,
+            &format!("batch:batch-mira-immediate-1-chatter-{i:03}"),
             ThreadAttentionResponse::Accepted {
                 delivery: ThreadAttentionDelivery::Buffered,
-                turn_id: Some(format!("old-turn-{i}")),
+                turn_id: Some(format!("chatter-turn-{i}")),
             },
+            Some(ThreadAttentionPresentationHint::Chatter),
         ));
     }
-    // An older active-turn notice
-    notices.push(sample_notice(
+    // 50 old legacy/operator wrapped monitor batches WITHOUT hint (unknown, NOT chatter!)
+    for i in 0..50 {
+        notices.push(sample_monitor_notice(
+            "thread-1",
+            &format!("batch:batch-mira-operator_burst-1-legacy-{i:03}"),
+            ThreadAttentionResponse::Accepted {
+                delivery: ThreadAttentionDelivery::Started,
+                turn_id: Some(format!("legacy-turn-{i}")),
+            },
+            None,
+        ));
+    }
+    // Active-turn notice
+    notices.push(sample_monitor_notice(
         "thread-1",
-        "active-turn-notice",
-        ThreadAttentionOriginKind::Monitor,
-        None,
+        "batch:batch-mira-immediate-1-active",
         ThreadAttentionResponse::Accepted {
             delivery: ThreadAttentionDelivery::Started,
             turn_id: Some("live-turn".into()),
         },
+        None,
     ));
-    // A fresh direct reply buried behind 25 newer monitor chatter notices
-    notices.push(sample_notice(
+    // Fresh direct reply arriving via wrapped kind=monitor, sender=None, hint=DirectReply
+    notices.push(sample_monitor_notice(
         "thread-1",
-        "00-fresh-direct-reply",
-        ThreadAttentionOriginKind::DeskComment,
-        Some("tiki"),
+        "batch:batch-mira-immediate-1-00-direct-reply",
         ThreadAttentionResponse::Accepted {
             delivery: ThreadAttentionDelivery::Buffered,
             turn_id: Some("reply-turn".into()),
         },
+        Some(ThreadAttentionPresentationHint::DirectReply),
     ));
-    // An unanswered question (Held BlockingRequest)
-    notices.push(sample_notice(
+    // Unanswered question (Held BlockingRequest)
+    notices.push(sample_monitor_notice(
         "thread-1",
-        "01-unanswered-question",
-        ThreadAttentionOriginKind::Peer,
-        Some("mira"),
+        "batch:batch-mira-immediate-1-01-unanswered",
         ThreadAttentionResponse::Held {
             reason: ThreadAttentionHeldReason::BlockingRequest,
         },
-    ));
-    // An uncertain admission notice
-    notices.push(sample_notice(
-        "thread-1",
-        "02-uncertain",
-        ThreadAttentionOriginKind::Monitor,
         None,
+    ));
+    // Uncertain admission
+    notices.push(sample_monitor_notice(
+        "thread-1",
+        "batch:batch-mira-immediate-1-02-uncertain",
         ThreadAttentionResponse::Held {
             reason: ThreadAttentionHeldReason::AdmissionUncertain,
         },
+        None,
     ));
-    // 25 newer monitor chatter batches arriving after the direct reply & held items
+    // 25 newer wrapped monitor chatter batches
     for i in 0..25 {
-        notices.push(sample_notice(
+        notices.push(sample_monitor_notice(
             "thread-1",
-            &format!("yy-newer-{i:02}"),
-            ThreadAttentionOriginKind::Monitor,
-            None,
+            &format!("batch:batch-mira-immediate-1-newer-{i:02}"),
             ThreadAttentionResponse::Accepted {
                 delivery: ThreadAttentionDelivery::Buffered,
                 turn_id: Some(format!("newer-turn-{i}")),
             },
+            Some(ThreadAttentionPresentationHint::Chatter),
         ));
     }
 
@@ -213,26 +214,24 @@ fn select_attention_notices_condenses_old_chatter_while_preserving_held_active_a
         .collect();
 
     assert_eq!(selection.total_ledger_count, total);
-    assert!(
-        selection.notices.len() <= RESUME_ATTENTION_RECENT_LIMIT + 4,
-        "expected bounded startup replay, got {} notices: {ids:?}",
-        selection.notices.len()
-    );
-    assert_eq!(
-        selection.omitted_accepted_count,
-        total - selection.notices.len()
-    );
-    assert!(ids.contains(&"active-turn-notice"));
-    assert!(ids.contains(&"00-fresh-direct-reply"));
-    assert!(ids.contains(&"01-unanswered-question"));
-    assert!(ids.contains(&"02-uncertain"));
-    assert!(ids.contains(&"yy-newer-24"));
-    assert!(!ids.contains(&"zz-old-0000"));
-    // Chronological order preserved: direct reply before newest chatter
+    assert_eq!(selection.notices.len(), RESUME_ATTENTION_RECENT_LIMIT + 4);
+    assert_eq!(selection.omitted_chatter_count, 100 + (25 - RESUME_ATTENTION_RECENT_LIMIT));
+    assert_eq!(selection.omitted_unhinted_count, 50);
+    let summary = selection.summary_message().expect("summary message");
+    assert!(summary.contains("117 chatter, 50 unhinted"), "{summary}");
+    assert!(ids.contains(&"batch:batch-mira-immediate-1-active"));
+    assert!(ids.contains(&"batch:batch-mira-immediate-1-00-direct-reply"));
+    assert!(ids.contains(&"batch:batch-mira-immediate-1-01-unanswered"));
+    assert!(ids.contains(&"batch:batch-mira-immediate-1-02-uncertain"));
+    assert!(ids.contains(&"batch:batch-mira-immediate-1-newer-24"));
+    assert!(!ids.contains(&"batch:batch-mira-immediate-1-chatter-000"));
     let reply_pos = ids
         .iter()
-        .position(|id| *id == "00-fresh-direct-reply")
+        .position(|id| *id == "batch:batch-mira-immediate-1-00-direct-reply")
         .unwrap();
-    let newest_pos = ids.iter().position(|id| *id == "yy-newer-24").unwrap();
+    let newest_pos = ids
+        .iter()
+        .position(|id| *id == "batch:batch-mira-immediate-1-newer-24")
+        .unwrap();
     assert!(reply_pos < newest_pos);
 }

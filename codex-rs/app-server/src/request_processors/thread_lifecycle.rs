@@ -1124,11 +1124,38 @@ pub(super) const RESUME_ATTENTION_CONDENSED_PREFIX: &str = "Attention replay con
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ResumeAttentionSelection {
     pub(super) notices: Vec<codex_app_server_protocol::ThreadAttentionNotification>,
-    pub(super) omitted_accepted_count: usize,
+    pub(super) omitted_chatter_count: usize,
+    pub(super) omitted_unhinted_count: usize,
     pub(super) total_ledger_count: usize,
 }
 
-fn is_direct_attention_origin(
+impl ResumeAttentionSelection {
+    pub(super) fn omitted_total(&self) -> usize {
+        self.omitted_chatter_count + self.omitted_unhinted_count
+    }
+
+    pub(super) fn summary_message(&self) -> Option<String> {
+        let omitted = self.omitted_total();
+        if omitted == 0 {
+            return None;
+        }
+        let shown = self.notices.len();
+        let total = self.total_ledger_count;
+        Some(match (self.omitted_chatter_count, self.omitted_unhinted_count) {
+            (c, 0) => format!(
+                "{RESUME_ATTENTION_CONDENSED_PREFIX} {c} earlier chatter notices omitted from startup view (showing {shown} recent/active; all {total} remain intact in the attention ledger)."
+            ),
+            (0, u) => format!(
+                "{RESUME_ATTENTION_CONDENSED_PREFIX} {u} earlier unhinted notices omitted from startup view (showing {shown} recent/active; all {total} remain intact in the attention ledger)."
+            ),
+            (c, u) => format!(
+                "{RESUME_ATTENTION_CONDENSED_PREFIX} {omitted} earlier accepted notices omitted from startup view ({c} chatter, {u} unhinted; showing {shown} recent/active; all {total} remain intact in the attention ledger)."
+            ),
+        })
+    }
+}
+
+fn is_legacy_direct_attention_origin(
     origin: &codex_app_server_protocol::ThreadAttentionOrigin,
 ) -> bool {
     matches!(
@@ -1139,6 +1166,14 @@ fn is_direct_attention_origin(
     )
 }
 
+fn is_direct_reply_notice(notice: &codex_app_server_protocol::ThreadAttentionNotification) -> bool {
+    match notice.presentation_hint {
+        Some(codex_app_server_protocol::ThreadAttentionPresentationHint::DirectReply) => true,
+        Some(codex_app_server_protocol::ThreadAttentionPresentationHint::Chatter) => false,
+        None => notice.origins.iter().any(is_legacy_direct_attention_origin),
+    }
+}
+
 /// Condense startup/resume attention presentation without mutating, acknowledging,
 /// clearing, or discarding any receipt in the canonical AttentionLedger.
 ///
@@ -1146,8 +1181,12 @@ fn is_direct_attention_origin(
 /// - 100% of Held notices (e.g., BlockingRequest / unanswered questions, AdmissionUncertain)
 /// - 100% of notices attached to the currently active turn
 /// - the most recent accepted notices overall (up to RESUME_ATTENTION_RECENT_LIMIT)
-/// - the most recent direct replies (Peer / Desk / DeskComment, up to
-///   RESUME_ATTENTION_DIRECT_REPLY_LIMIT) so monitor/periodic chatter never hides a direct reply.
+/// - the most recent direct replies (typed presentationHint=directReply on native monitor
+///   batches, or legacy Peer/Desk/DeskComment origins, up to RESUME_ATTENTION_DIRECT_REPLY_LIMIT)
+///   so ambient chatter never hides a direct reply.
+///
+/// Old wrapped monitor receipts without a hint (presentation_hint == None) are tracked
+/// honestly as unhinted rather than misclassified as chatter.
 pub(super) fn select_attention_notices_for_resume(
     notices: Vec<codex_app_server_protocol::ThreadAttentionNotification>,
     active_turn_id: Option<&str>,
@@ -1170,7 +1209,7 @@ pub(super) fn select_attention_notices_for_resume(
                     keep[idx] = true;
                     recent_accepted += 1;
                 }
-                if notice.origins.iter().any(is_direct_attention_origin)
+                if is_direct_reply_notice(notice)
                     && recent_direct < RESUME_ATTENTION_DIRECT_REPLY_LIMIT
                 {
                     keep[idx] = true;
@@ -1180,15 +1219,24 @@ pub(super) fn select_attention_notices_for_resume(
         }
     }
 
-    let selected = notices
-        .into_iter()
-        .enumerate()
-        .filter_map(|(idx, notice)| keep[idx].then_some(notice))
-        .collect::<Vec<_>>();
-    let omitted_accepted_count = total_ledger_count.saturating_sub(selected.len());
+    let mut selected = Vec::new();
+    let mut omitted_chatter_count = 0usize;
+    let mut omitted_unhinted_count = 0usize;
+    for (idx, notice) in notices.into_iter().enumerate() {
+        if keep[idx] {
+            selected.push(notice);
+        } else if notice.presentation_hint
+            == Some(codex_app_server_protocol::ThreadAttentionPresentationHint::Chatter)
+        {
+            omitted_chatter_count += 1;
+        } else {
+            omitted_unhinted_count += 1;
+        }
+    }
     ResumeAttentionSelection {
         notices: selected,
-        omitted_accepted_count,
+        omitted_chatter_count,
+        omitted_unhinted_count,
         total_ledger_count,
     }
 }
@@ -1255,19 +1303,14 @@ pub(super) async fn restore_attention_after_resume(
         Ok(notices) => {
             let selection =
                 select_attention_notices_for_resume(notices, active_turn_id.as_deref());
-            if selection.omitted_accepted_count > 0 {
+            if let Some(message) = selection.summary_message() {
                 outgoing
                     .send_server_notification_to_connections(
                         &[connection_id],
                         ServerNotification::Warning(
                             codex_app_server_protocol::WarningNotification {
                                 thread_id: Some(conversation_id.to_string()),
-                                message: format!(
-                                    "{RESUME_ATTENTION_CONDENSED_PREFIX} {} earlier accepted notices omitted from startup view (showing {} recent/active; all {} remain intact in the attention ledger).",
-                                    selection.omitted_accepted_count,
-                                    selection.notices.len(),
-                                    selection.total_ledger_count,
-                                ),
+                                message,
                             },
                         ),
                     )

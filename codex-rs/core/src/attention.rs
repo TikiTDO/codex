@@ -114,7 +114,7 @@ impl LedgerState {
                 }
                 if last_seen
                     .get(&notice.batch_id)
-                    .is_some_and(|previous| previous == notice)
+                    .is_some_and(|previous| previous.same_canonical_receipt(notice))
                 {
                     continue;
                 }
@@ -436,6 +436,7 @@ mod tests {
             admission: ThreadAttentionResponse::Held {
                 reason: ThreadAttentionHeldReason::AdmissionUncertain,
             },
+            presentation_hint: None,
         }
     }
     #[test]

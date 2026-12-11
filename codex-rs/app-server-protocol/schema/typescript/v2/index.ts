@@ -555,6 +555,7 @@ export type { ThreadAttentionNotification } from "./ThreadAttentionNotification"
 export type { ThreadAttentionOrigin } from "./ThreadAttentionOrigin";
 export type { ThreadAttentionOriginKind } from "./ThreadAttentionOriginKind";
 export type { ThreadAttentionParams } from "./ThreadAttentionParams";
+export type { ThreadAttentionPresentationHint } from "./ThreadAttentionPresentationHint";
 export type { ThreadAttentionResponse } from "./ThreadAttentionResponse";
 export type { ThreadClosedNotification } from "./ThreadClosedNotification";
 export type { ThreadCompactStartParams } from "./ThreadCompactStartParams";

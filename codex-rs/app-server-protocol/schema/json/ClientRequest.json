@@ -4917,6 +4917,17 @@
           },
           "type": "array"
         },
+        "presentationHint": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadAttentionPresentationHint"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional, receipt-neutral presentation hint from the caller's routing policy."
+        },
         "threadId": {
           "type": "string"
         }
@@ -4927,6 +4938,14 @@
         "threadId"
       ],
       "type": "object"
+    },
+    "ThreadAttentionPresentationHint": {
+      "description": "Optional, receipt-neutral presentation hint supplied by the caller's routing policy. Absence means unknown/unclassified, never chatter. Never alters source binding or quarantine.",
+      "enum": [
+        "directReply",
+        "chatter"
+      ],
+      "type": "string"
     },
     "ThreadCompactStartParams": {
       "properties": {

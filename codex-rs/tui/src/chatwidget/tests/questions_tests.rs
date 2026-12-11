@@ -43,6 +43,7 @@ async fn quiet_attention_poisoned_cache_retains_whole_notice_and_same_cell_updat
         admission: ThreadAttentionResponse::Held {
             reason: ThreadAttentionHeldReason::Busy,
         },
+        presentation_hint: None,
     };
     chat.handle_server_notification(ServerNotification::ThreadAttention(notice.clone()), None);
     let mut emitted = None;
@@ -203,6 +204,7 @@ async fn quiet_attention_completion_and_error_keep_original_question_answerable_
                 delivery: ThreadAttentionDelivery::Started,
                 turn_id: Some("background".into()),
             },
+            presentation_hint: None,
         };
         for _ in 0..2 {
             chat.handle_server_notification(
@@ -1449,31 +1451,35 @@ async fn quiet_attention_condensed_resume_notice_renders_info_without_clobbering
     chat.handle_server_notification(
         ServerNotification::ThreadAttention(ThreadAttentionNotification {
             thread_id: thread_id.to_string(),
-            batch_id: "00-fresh-direct-reply".into(),
+            batch_id: "batch:batch-mira-immediate-1-reply".into(),
             origins: vec![ThreadAttentionOrigin {
-                kind: ThreadAttentionOriginKind::DeskComment,
-                source_ref: "comment:76258".into(),
-                sender: Some("tiki".into()),
+                kind: ThreadAttentionOriginKind::Monitor,
+                source_ref: "batch:batch-mira-immediate-1-reply/0".into(),
+                sender: None,
             }],
             admission: ThreadAttentionResponse::Accepted {
                 delivery: ThreadAttentionDelivery::Buffered,
                 turn_id: Some("turn-reply".into()),
             },
+            presentation_hint: Some(
+                codex_app_server_protocol::ThreadAttentionPresentationHint::DirectReply,
+            ),
         }),
         None,
     );
     chat.handle_server_notification(
         ServerNotification::ThreadAttention(ThreadAttentionNotification {
             thread_id: thread_id.to_string(),
-            batch_id: "01-unanswered-question".into(),
+            batch_id: "batch:batch-mira-immediate-1-held".into(),
             origins: vec![ThreadAttentionOrigin {
-                kind: ThreadAttentionOriginKind::Peer,
-                source_ref: "cue:mira".into(),
-                sender: Some("mira".into()),
+                kind: ThreadAttentionOriginKind::Monitor,
+                source_ref: "batch:batch-mira-immediate-1-held/0".into(),
+                sender: None,
             }],
             admission: ThreadAttentionResponse::Held {
                 reason: ThreadAttentionHeldReason::BlockingRequest,
             },
+            presentation_hint: None,
         }),
         None,
     );
@@ -1486,8 +1492,9 @@ async fn quiet_attention_condensed_resume_notice_renders_info_without_clobbering
         .collect::<Vec<_>>()
         .join("\n");
     assert!(rendered.contains("Attention replay condensed: 120 earlier accepted notices"));
-    assert!(rendered.contains("Attention · tiki · context buffered"));
-    assert!(rendered.contains("Attention · mira · held for your answer or approval"));
+    assert!(rendered.contains("Attention · batch:batch-mira-immediate-1-reply/0 · context buffered"));
+    let collapsed = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(collapsed.contains("Attention · batch:batch-mira-immediate-1-held/0 · held for your answer or approval"), "{collapsed}");
     assert_eq!(question_count(&chat), 2);
     assert_eq!(chat.bottom_pane.question_editor().capture(), before);
     assert_eq!(chat.bottom_pane.composer_text(), "main draft");
