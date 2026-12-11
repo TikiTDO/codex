@@ -611,3 +611,313 @@ async fn quiet_attention_consumed_steer_case(
     server.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn quiet_attention_resume_condenses_old_chatter_while_keeping_direct_reply_unanswered_question_and_full_ledger()
+-> Result<()> {
+    use codex_app_server_protocol::ThreadAttentionHeldReason;
+    use codex_app_server_protocol::ThreadAttentionNotification;
+    use codex_app_server_protocol::WarningNotification;
+    use std::io::Write;
+
+    let server =
+        create_mock_responses_server_sequence(vec![create_final_assistant_message_sse_response(
+            "seed turn complete",
+        )?])
+        .await;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri()).write(home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let thread = app
+        .start_thread(ThreadStartParams::default())
+        .await?
+        .thread;
+
+    // Admit one real idle attention batch so the canonical rollout exists on disk.
+    let seed_receipt: ThreadAttentionResponse = timeout(
+        READ_TIMEOUT,
+        app.request(|request_id| ClientRequest::ThreadAttention {
+            request_id,
+            params: ThreadAttentionParams {
+                thread_id: thread.id.clone(),
+                batch_id: "zz-seed-000".into(),
+                origins: vec![ThreadAttentionOrigin {
+                    kind: ThreadAttentionOriginKind::Monitor,
+                    source_ref: "monitor:seed".into(),
+                    sender: None,
+                }],
+            },
+        }),
+    )
+    .await??;
+    assert!(matches!(
+        seed_receipt,
+        ThreadAttentionResponse::Accepted {
+            delivery: ThreadAttentionDelivery::Started,
+            ..
+        }
+    ));
+    timeout(READ_TIMEOUT, async {
+        loop {
+            let JSONRPCMessage::Notification(n) = app.read_next_message().await? else {
+                continue;
+            };
+            if n.method == "turn/completed" {
+                break;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+
+    // Fetch canonical rollout path before clean shutdown.
+    let resumed_for_path: ThreadResumeResponse = timeout(
+        READ_TIMEOUT,
+        app.request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: thread.id.clone(),
+                ..Default::default()
+            },
+        }),
+    )
+    .await??;
+    let rollout_path = resumed_for_path
+        .thread
+        .path
+        .expect("materialized rollout path");
+    assert!(
+        timeout(READ_TIMEOUT, app.shutdown_gracefully())
+            .await??
+            .success()
+    );
+    drop(app);
+
+    // Append 134 canonical rollout attention receipts directly in exact ordinal order:
+    // - 120 old accepted monitor/periodic chatter batches ("zz-old-000".."zz-old-119")
+    // - 1 fresh direct reply ("00-fresh-direct-reply", alphabetically FIRST so naive
+    //   batch_id sorting would drop it!)
+    // - 1 unanswered question ("01-unanswered-question", Held BlockingRequest)
+    // - 12 newer monitor chatter batches ("yy-newer-00".."yy-newer-11") pushing the
+    //   fresh direct reply past the 8-item recent tail.
+    let existing = std::fs::read_to_string(&rollout_path)?;
+    let mut next_ordinal = existing.lines().count() as u64;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&rollout_path)?;
+    let mut append_notice = |batch_id: &str,
+                             kind: &str,
+                             source_ref: &str,
+                             sender: Option<&str>,
+                             admission: serde_json::Value|
+     -> Result<()> {
+        let mut origin = serde_json::json!({
+            "kind": kind,
+            "sourceRef": source_ref,
+        });
+        if let Some(sender) = sender {
+            origin["sender"] = serde_json::Value::String(sender.to_owned());
+        }
+        let line = serde_json::json!({
+            "timestamp": "2026-12-11T20:00:00.000Z",
+            "ordinal": next_ordinal,
+            "type": "event_msg",
+            "payload": {
+                "type": "thread_attention",
+                "threadId": thread.id,
+                "batchId": batch_id,
+                "origins": [origin],
+                "admission": admission,
+            }
+        });
+        next_ordinal += 1;
+        writeln!(file, "{line}")?;
+        Ok(())
+    };
+
+    for i in 0..120 {
+        let kind = if i % 2 == 0 { "monitor" } else { "periodic" };
+        append_notice(
+            &format!("zz-old-{i:03}"),
+            kind,
+            &format!("chatter:{i:03}"),
+            None,
+            serde_json::json!({
+                "status": "accepted",
+                "delivery": "buffered",
+                "turnId": format!("old-turn-{i:03}"),
+            }),
+        )?;
+    }
+    append_notice(
+        "00-fresh-direct-reply",
+        "deskComment",
+        "comment:76258",
+        Some("tiki"),
+        serde_json::json!({
+            "status": "accepted",
+            "delivery": "buffered",
+            "turnId": "reply-turn",
+        }),
+    )?;
+    append_notice(
+        "01-unanswered-question",
+        "peer",
+        "cue:mira-question",
+        Some("mira"),
+        serde_json::json!({
+            "status": "held",
+            "reason": "blockingRequest",
+        }),
+    )?;
+    for i in 0..12 {
+        append_notice(
+            &format!("yy-newer-{i:02}"),
+            "monitor",
+            &format!("newer:{i:02}"),
+            None,
+            serde_json::json!({
+                "status": "accepted",
+                "delivery": "buffered",
+                "turnId": format!("newer-turn-{i:02}"),
+            }),
+        )?;
+    }
+    file.flush()?;
+    drop(file);
+
+    // Cold restart & resume!
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let _: ThreadResumeResponse = timeout(
+        READ_TIMEOUT,
+        app.request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: thread.id.clone(),
+                ..Default::default()
+            },
+        }),
+    )
+    .await??;
+    // ThreadAttentionList acts as an exact-thread barrier AFTER restore_attention_after_resume
+    // AND verifies the canonical ledger kept 100% of all 135 receipts untouched!
+    let full_ledger: ThreadAttentionListResponse = timeout(
+        READ_TIMEOUT,
+        app.request(|request_id| ClientRequest::ThreadAttentionList {
+            request_id,
+            params: ThreadAttentionListParams {
+                thread_id: thread.id.clone(),
+            },
+        }),
+    )
+    .await??;
+    assert_eq!(
+        full_ledger.notices.len(),
+        135,
+        "startup condensation must NEVER acknowledge, clear, or drop any ledger receipt"
+    );
+
+    let methods = app.pending_notification_methods();
+    let warning_count = methods.iter().filter(|m| m.as_str() == "warning").count();
+    let replayed_count = methods
+        .iter()
+        .filter(|m| m.as_str() == "thread/attention")
+        .count();
+    assert_eq!(warning_count, 1, "expected exactly 1 condensed summary notice");
+    assert_eq!(
+        replayed_count, 10,
+        "expected 8 recent monitor notices + 1 fresh direct reply + 1 held unanswered question, got {replayed_count}"
+    );
+
+    let summary: WarningNotification = timeout(READ_TIMEOUT, app.read_notification("warning"))
+        .await??;
+    assert!(
+        summary
+            .message
+            .contains("Attention replay condensed: 125 earlier accepted notices omitted"),
+        "unexpected summary message: {}",
+        summary.message
+    );
+    assert!(
+        summary
+            .message
+            .contains("all 135 remain intact in the attention ledger"),
+        "unexpected summary message: {}",
+        summary.message
+    );
+
+    let mut replayed = Vec::with_capacity(replayed_count);
+    for _ in 0..replayed_count {
+        let notice: ThreadAttentionNotification =
+            timeout(READ_TIMEOUT, app.read_notification("thread/attention")).await??;
+        replayed.push(notice);
+    }
+    let replayed_ids: Vec<&str> = replayed.iter().map(|n| n.batch_id.as_str()).collect();
+    assert!(
+        replayed_ids.contains(&"00-fresh-direct-reply"),
+        "fresh direct reply must remain visible on resume: {replayed_ids:?}"
+    );
+    assert!(
+        replayed_ids.contains(&"01-unanswered-question"),
+        "unanswered question (Held BlockingRequest) must remain visible on resume: {replayed_ids:?}"
+    );
+    assert!(
+        replayed.iter().any(|n| {
+            n.batch_id == "01-unanswered-question"
+                && n.admission
+                    == ThreadAttentionResponse::Held {
+                        reason: ThreadAttentionHeldReason::BlockingRequest,
+                    }
+        }),
+        "unanswered question held status must remain intact"
+    );
+    assert!(
+        !replayed_ids.contains(&"zz-old-000"),
+        "old monitor chatter must be omitted from startup replay: {replayed_ids:?}"
+    );
+    assert_eq!(
+        replayed_ids.last().copied(),
+        Some("yy-newer-11"),
+        "chronological order must place newest notice last: {replayed_ids:?}"
+    );
+
+    // Retrying an omitted old batch still hits canonical ledger quarantine losslessly.
+    let retry_omitted: ThreadAttentionResponse = timeout(
+        READ_TIMEOUT,
+        app.request(|request_id| ClientRequest::ThreadAttention {
+            request_id,
+            params: ThreadAttentionParams {
+                thread_id: thread.id.clone(),
+                batch_id: "zz-old-000".into(),
+                origins: vec![ThreadAttentionOrigin {
+                    kind: ThreadAttentionOriginKind::Monitor,
+                    source_ref: "chatter:000".into(),
+                    sender: None,
+                }],
+            },
+        }),
+    )
+    .await??;
+    assert_eq!(
+        retry_omitted,
+        ThreadAttentionResponse::Accepted {
+            delivery: ThreadAttentionDelivery::Buffered,
+            turn_id: Some("old-turn-000".into()),
+        }
+    );
+
+    assert!(
+        timeout(READ_TIMEOUT, app.shutdown_gracefully())
+            .await??
+            .success()
+    );
+    Ok(())
+}

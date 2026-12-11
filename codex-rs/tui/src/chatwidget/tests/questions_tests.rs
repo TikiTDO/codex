@@ -1417,3 +1417,78 @@ async fn archived_view_collapses_questions_and_retains_answers() {
     assert!(render_bottom_popup(&chat, /*width*/ 100).contains("kept answer"));
     assert_no_submit_op(&mut ops);
 }
+
+#[tokio::test]
+async fn quiet_attention_condensed_resume_notice_renders_info_without_clobbering_unanswered_questions() {
+    use codex_app_server_protocol::ThreadAttentionDelivery;
+    use codex_app_server_protocol::ThreadAttentionHeldReason;
+    use codex_app_server_protocol::ThreadAttentionNotification;
+    use codex_app_server_protocol::ThreadAttentionOrigin;
+    use codex_app_server_protocol::ThreadAttentionOriginKind;
+    use codex_app_server_protocol::ThreadAttentionResponse;
+    use codex_app_server_protocol::WarningNotification;
+
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    chat.bottom_pane
+        .set_composer_text("main draft".into(), Vec::new(), Vec::new());
+    chat.add_async_questions("original-message", &questions());
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    chat.bottom_pane.handle_paste("retained answer".into());
+    let before = chat.bottom_pane.question_editor().capture();
+
+    chat.handle_server_notification(
+        ServerNotification::Warning(WarningNotification {
+            thread_id: Some(thread_id.to_string()),
+            message: "Attention replay condensed: 120 earlier accepted notices omitted from startup view (showing 10 recent/active; all 130 remain intact in the attention ledger).".into(),
+        }),
+        None,
+    );
+    chat.handle_server_notification(
+        ServerNotification::ThreadAttention(ThreadAttentionNotification {
+            thread_id: thread_id.to_string(),
+            batch_id: "00-fresh-direct-reply".into(),
+            origins: vec![ThreadAttentionOrigin {
+                kind: ThreadAttentionOriginKind::DeskComment,
+                source_ref: "comment:76258".into(),
+                sender: Some("tiki".into()),
+            }],
+            admission: ThreadAttentionResponse::Accepted {
+                delivery: ThreadAttentionDelivery::Buffered,
+                turn_id: Some("turn-reply".into()),
+            },
+        }),
+        None,
+    );
+    chat.handle_server_notification(
+        ServerNotification::ThreadAttention(ThreadAttentionNotification {
+            thread_id: thread_id.to_string(),
+            batch_id: "01-unanswered-question".into(),
+            origins: vec![ThreadAttentionOrigin {
+                kind: ThreadAttentionOriginKind::Peer,
+                source_ref: "cue:mira".into(),
+                sender: Some("mira".into()),
+            }],
+            admission: ThreadAttentionResponse::Held {
+                reason: ThreadAttentionHeldReason::BlockingRequest,
+            },
+        }),
+        None,
+    );
+
+    let cells = drain_insert_history(&mut rx);
+    assert_eq!(cells.len(), 3, "expected 1 condensed info cell + 2 attention cells");
+    let rendered = cells
+        .iter()
+        .map(|cell| lines_to_single_string(cell))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Attention replay condensed: 120 earlier accepted notices"));
+    assert!(rendered.contains("Attention · tiki · context buffered"));
+    assert!(rendered.contains("Attention · mira · held for your answer or approval"));
+    assert_eq!(question_count(&chat), 2);
+    assert_eq!(chat.bottom_pane.question_editor().capture(), before);
+    assert_eq!(chat.bottom_pane.composer_text(), "main draft");
+}

@@ -1117,6 +1117,82 @@ fn attention_resume_markers(
     Some(markers.into_values().collect())
 }
 
+pub(super) const RESUME_ATTENTION_RECENT_LIMIT: usize = 8;
+pub(super) const RESUME_ATTENTION_DIRECT_REPLY_LIMIT: usize = 4;
+pub(super) const RESUME_ATTENTION_CONDENSED_PREFIX: &str = "Attention replay condensed:";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ResumeAttentionSelection {
+    pub(super) notices: Vec<codex_app_server_protocol::ThreadAttentionNotification>,
+    pub(super) omitted_accepted_count: usize,
+    pub(super) total_ledger_count: usize,
+}
+
+fn is_direct_attention_origin(
+    origin: &codex_app_server_protocol::ThreadAttentionOrigin,
+) -> bool {
+    matches!(
+        origin.kind,
+        codex_app_server_protocol::ThreadAttentionOriginKind::Peer
+            | codex_app_server_protocol::ThreadAttentionOriginKind::Desk
+            | codex_app_server_protocol::ThreadAttentionOriginKind::DeskComment
+    )
+}
+
+/// Condense startup/resume attention presentation without mutating, acknowledging,
+/// clearing, or discarding any receipt in the canonical AttentionLedger.
+///
+/// Always retains:
+/// - 100% of Held notices (e.g., BlockingRequest / unanswered questions, AdmissionUncertain)
+/// - 100% of notices attached to the currently active turn
+/// - the most recent accepted notices overall (up to RESUME_ATTENTION_RECENT_LIMIT)
+/// - the most recent direct replies (Peer / Desk / DeskComment, up to
+///   RESUME_ATTENTION_DIRECT_REPLY_LIMIT) so monitor/periodic chatter never hides a direct reply.
+pub(super) fn select_attention_notices_for_resume(
+    notices: Vec<codex_app_server_protocol::ThreadAttentionNotification>,
+    active_turn_id: Option<&str>,
+) -> ResumeAttentionSelection {
+    let total_ledger_count = notices.len();
+    let mut keep = vec![false; total_ledger_count];
+    let mut recent_accepted = 0usize;
+    let mut recent_direct = 0usize;
+
+    for (idx, notice) in notices.iter().enumerate().rev() {
+        match &notice.admission {
+            codex_app_server_protocol::ThreadAttentionResponse::Held { .. } => {
+                keep[idx] = true;
+            }
+            codex_app_server_protocol::ThreadAttentionResponse::Accepted { turn_id, .. } => {
+                if active_turn_id.is_some_and(|active| turn_id.as_deref() == Some(active)) {
+                    keep[idx] = true;
+                }
+                if recent_accepted < RESUME_ATTENTION_RECENT_LIMIT {
+                    keep[idx] = true;
+                    recent_accepted += 1;
+                }
+                if notice.origins.iter().any(is_direct_attention_origin)
+                    && recent_direct < RESUME_ATTENTION_DIRECT_REPLY_LIMIT
+                {
+                    keep[idx] = true;
+                    recent_direct += 1;
+                }
+            }
+        }
+    }
+
+    let selected = notices
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, notice)| keep[idx].then_some(notice))
+        .collect::<Vec<_>>();
+    let omitted_accepted_count = total_ledger_count.saturating_sub(selected.len());
+    ResumeAttentionSelection {
+        notices: selected,
+        omitted_accepted_count,
+        total_ledger_count,
+    }
+}
+
 /// Shared by warm listener resume and cold CLIENT resume, after the native
 /// response/usage/goal/request replay and before idle. Receipts are independent.
 pub(super) async fn restore_attention_after_resume(
@@ -1144,9 +1220,12 @@ pub(super) async fn restore_attention_after_resume(
         state.active_turn_id().map(str::to_owned)
     };
     let markers = match presentation {
-        Ok(presentation) => {
-            attention_resume_markers(conversation_id, presentation, foreground, active_turn_id)
-        }
+        Ok(presentation) => attention_resume_markers(
+            conversation_id,
+            presentation,
+            foreground,
+            active_turn_id.clone(),
+        ),
         Err(error) => {
             tracing::warn!(%error, thread_id = %conversation_id, "native attention source/view unavailable");
             None
@@ -1172,9 +1251,29 @@ pub(super) async fn restore_attention_after_resume(
         )
         .await;
     }
-    match conversation.attention_snapshot().await {
+    match conversation.attention_snapshot_chronological().await {
         Ok(notices) => {
-            for notice in notices {
+            let selection =
+                select_attention_notices_for_resume(notices, active_turn_id.as_deref());
+            if selection.omitted_accepted_count > 0 {
+                outgoing
+                    .send_server_notification_to_connections(
+                        &[connection_id],
+                        ServerNotification::Warning(
+                            codex_app_server_protocol::WarningNotification {
+                                thread_id: Some(conversation_id.to_string()),
+                                message: format!(
+                                    "{RESUME_ATTENTION_CONDENSED_PREFIX} {} earlier accepted notices omitted from startup view (showing {} recent/active; all {} remain intact in the attention ledger).",
+                                    selection.omitted_accepted_count,
+                                    selection.notices.len(),
+                                    selection.total_ledger_count,
+                                ),
+                            },
+                        ),
+                    )
+                    .await;
+            }
+            for notice in selection.notices {
                 outgoing
                     .send_server_notification_to_connections(
                         &[connection_id],

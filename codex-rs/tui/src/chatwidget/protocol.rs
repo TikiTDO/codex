@@ -402,7 +402,17 @@ impl ChatWidget {
                 ]);
             }
             ServerNotification::Warning(notification) => {
-                if self.warning_display_state.startup_complete {
+                if notification
+                    .message
+                    .starts_with("Attention replay condensed:")
+                {
+                    if self
+                        .warning_display_state
+                        .should_display(&notification.message)
+                    {
+                        self.add_info_message(notification.message, /*hint*/ None);
+                    }
+                } else if self.warning_display_state.startup_complete {
                     self.on_warning(notification.message);
                 } else if self
                     .warning_display_state

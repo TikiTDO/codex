@@ -961,6 +961,21 @@ impl CodexThread {
             .await
     }
 
+    /// Complete canonical receipt projection in chronological observation order
+    /// (oldest first, newest last) for bounded startup/resume presentation.
+    pub async fn attention_snapshot_chronological(
+        &self,
+    ) -> Result<
+        Vec<codex_protocol::attention::ThreadAttentionNotification>,
+        codex_protocol::attention::AttentionError,
+    > {
+        self.session
+            .services
+            .attention_ledger
+            .snapshot_chronological(self.session.thread_id, self.session.live_thread())
+            .await
+    }
+
     /// Once enqueued, dropping the caller cancels observation only. Core owns
     /// the complete durable transaction independently of this waiter.
     pub async fn submit_attention(
