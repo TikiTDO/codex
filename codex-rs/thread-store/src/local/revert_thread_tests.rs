@@ -356,6 +356,7 @@ fn paginated_params(store: &LocalThreadStore, thread_id: ThreadId) -> CreateThre
         thread_id,
         extra_config: None,
         forked_from_id: None,
+        last_inherited_turn_id: None,
         parent_thread_id: None,
         source: SessionSource::Exec,
         thread_source: None,
@@ -407,6 +408,7 @@ fn turn_started(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
         turn_attribution: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         trace_id: None,
         started_at: Some(10),
@@ -419,6 +421,7 @@ fn turn_completed(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
         root_turn_id: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
         last_agent_message: None,
         error: None,
         started_at: Some(10),
@@ -558,10 +561,10 @@ async fn canonical_attention_revert_cold_resume_refuses_receipts_and_keeps_foreg
         .expect("reverted foreground model context remains readable");
     assert_eq!(foreground.thread_id, id);
     assert!(foreground.items.iter().any(
-        |item| matches!(item, RolloutItem::EventMsg(EventMsg::TurnStarted(turn)) if turn.turn_id == "one")
+        |item| matches!(item, RolloutItem::EventMsg { event: EventMsg::TurnStarted(turn), .. } if turn.turn_id == "one")
     ));
     assert!(!foreground.items.iter().any(
-        |item| matches!(item, RolloutItem::EventMsg(EventMsg::TurnStarted(turn)) if turn.turn_id == "two")
+        |item| matches!(item, RolloutItem::EventMsg { event: EventMsg::TurnStarted(turn), .. } if turn.turn_id == "two")
     ));
     cold.shutdown_thread(id).await.unwrap();
 }
@@ -1085,7 +1088,7 @@ async fn assert_historic_refusal(
     assert_eq!(foreground.thread_id, id);
     assert_eq!(turn_ids(&cold, id).await, vec!["one"]);
     assert!(!foreground.items.iter().any(|item| matches!(
-        item, RolloutItem::EventMsg(EventMsg::TurnStarted(turn))
+        item, RolloutItem::EventMsg { event: EventMsg::TurnStarted(turn), .. }
             if turn.turn_id == "two" || turn.turn_id == "middle"
     )));
     cold.shutdown_thread(id).await.unwrap();
@@ -1630,7 +1633,7 @@ async fn canonical_attention_crash_orphan_ordinary_resume_never_claims_empty() {
                 .items
                 .iter()
                 .filter_map(|item| match item {
-                    RolloutItem::EventMsg(EventMsg::TurnStarted(turn)) => {
+                    RolloutItem::EventMsg { event: EventMsg::TurnStarted(turn), .. } => {
                         Some(turn.turn_id.as_str())
                     }
                     _ => None,

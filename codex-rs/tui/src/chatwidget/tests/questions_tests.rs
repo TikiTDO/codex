@@ -138,6 +138,7 @@ async fn quiet_attention_completion_and_error_keep_original_question_answerable_
         let before = chat.bottom_pane.question_editor().capture();
         let mut turn = Turn {
             id: "background".into(),
+            client_turn_id: None,
             root_turn_id: None,
             items: Vec::new(),
             items_view: TurnItemsView::Full,

@@ -343,7 +343,7 @@ async fn canonical_attention_migration_preserves_lifetime_independent_of_rollbac
                     );
                 }
                 store.create_thread(params).await.unwrap();
-                let RolloutItem::EventMsg(EventMsg::ThreadAttention(mut held)) = notice(id) else {
+                let RolloutItem::EventMsg { event: EventMsg::ThreadAttention(mut held), .. } = notice(id) else {
                     unreachable!()
                 };
                 held.batch_id = "z-held".into();
@@ -365,6 +365,7 @@ async fn canonical_attention_migration_preserves_lifetime_independent_of_rollbac
                 let expected = vec![held.clone(), admitted.clone()];
                 let start = RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
                     turn_id: "removed".into(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     trace_id: None,
                     turn_attribution: None,
@@ -496,7 +497,7 @@ async fn canonical_attention_migration_preserves_lifetime_independent_of_rollbac
                 ));
                 if !bounded_subagent {
                     assert!(!foreground.items.iter().any(|item|
-                        matches!(item, RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == "remove")));
+                        matches!(item, RolloutItem::EventMsg { event: EventMsg::UserMessage(event), .. } if event.message == "remove")));
                 }
                 cold.shutdown_thread(id).await.unwrap();
             }

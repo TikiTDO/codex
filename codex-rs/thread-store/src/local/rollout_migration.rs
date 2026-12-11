@@ -979,7 +979,7 @@ impl LocalThreadStore {
             if input.preserved_receipts.is_some()
                 && matches!(
                     &item,
-                    RolloutItem::EventMsg(codex_protocol::protocol::EventMsg::ThreadAttention(_))
+                    RolloutItem::EventMsg { event: codex_protocol::protocol::EventMsg::ThreadAttention(_), .. }
                 )
             {
                 continue;
@@ -1053,7 +1053,10 @@ impl LocalThreadStore {
             if plan.is_none()
                 && matches!(
                     &line.item,
-                    RolloutItem::EventMsg(codex_protocol::protocol::EventMsg::ThreadRolledBack(_))
+                    RolloutItem::EventMsg {
+                        event: codex_protocol::protocol::EventMsg::ThreadRolledBack(_),
+                        ..
+                    }
                 )
             {
                 return Ok(CanonicalizationAttempt::NeedsRollbackPlan);
@@ -1074,7 +1077,7 @@ impl LocalThreadStore {
             if input.preserved_receipts.is_some()
                 && matches!(
                     &line.item,
-                    RolloutItem::EventMsg(codex_protocol::protocol::EventMsg::ThreadAttention(_))
+                    RolloutItem::EventMsg { event: codex_protocol::protocol::EventMsg::ThreadAttention(_), .. }
                 )
             {
                 continue;
@@ -1286,6 +1289,7 @@ impl LocalThreadStore {
                     ordinal,
                     start_byte_offset: offset,
                     end_byte_offset: next_offset,
+                    verifiable: false,
                     fallback_created_at_ms: Some(fallback_created_at_ms),
                     changes: if is_inherited_subagent_history {
                         Default::default()
@@ -1305,6 +1309,7 @@ impl LocalThreadStore {
                 thread_history::apply_projection(
                     self,
                     thread_id,
+                    /*rollout_path*/ None,
                     batch_start,
                     offset,
                     /*initial_ordinal*/ 0,
@@ -1319,6 +1324,7 @@ impl LocalThreadStore {
             thread_history::apply_projection(
                 self,
                 thread_id,
+                /*rollout_path*/ None,
                 batch_start,
                 offset,
                 /*initial_ordinal*/ 0,
