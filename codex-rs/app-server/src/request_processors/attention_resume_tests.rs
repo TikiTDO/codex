@@ -233,5 +233,50 @@ fn select_attention_notices_handles_wrapped_monitor_direct_chatter_and_unhinted_
         .iter()
         .position(|id| *id == "batch:batch-mira-immediate-1-newer-24")
         .unwrap();
+    assert_eq!(selection.omitted_direct_reply_count, 0);
     assert!(reply_pos < newest_pos);
+}
+
+#[test]
+fn select_attention_notices_counts_overflow_direct_replies_separately_from_unhinted() {
+    use codex_app_server_protocol::ThreadAttentionDelivery;
+    use codex_app_server_protocol::ThreadAttentionPresentationHint;
+    use codex_app_server_protocol::ThreadAttentionResponse;
+
+    let mut notices = Vec::new();
+    // 6 older typed direct replies (exceeds RESUME_ATTENTION_DIRECT_REPLY_LIMIT = 4)
+    for i in 0..6 {
+        notices.push(sample_monitor_notice(
+            "thread-1",
+            &format!("batch:batch-mira-immediate-1-direct-{i:02}"),
+            ThreadAttentionResponse::Accepted {
+                delivery: ThreadAttentionDelivery::Buffered,
+                turn_id: Some(format!("direct-turn-{i}")),
+            },
+            Some(ThreadAttentionPresentationHint::DirectReply),
+        ));
+    }
+    // 10 newer chatter notices fill the 8-item recency window and push the oldest 2 direct replies out
+    for i in 0..10 {
+        notices.push(sample_monitor_notice(
+            "thread-1",
+            &format!("batch:batch-mira-immediate-1-chatter-{i:02}"),
+            ThreadAttentionResponse::Accepted {
+                delivery: ThreadAttentionDelivery::Buffered,
+                turn_id: Some(format!("chatter-turn-{i}")),
+            },
+            Some(ThreadAttentionPresentationHint::Chatter),
+        ));
+    }
+
+    let selection = select_attention_notices_for_resume(notices, None);
+    assert_eq!(selection.notices.len(), RESUME_ATTENTION_RECENT_LIMIT + RESUME_ATTENTION_DIRECT_REPLY_LIMIT);
+    assert_eq!(selection.omitted_direct_reply_count, 2);
+    assert_eq!(selection.omitted_chatter_count, 2);
+    assert_eq!(selection.omitted_unhinted_count, 0);
+    let summary = selection.summary_message().expect("summary message");
+    assert!(
+        summary.contains("4 earlier accepted notices omitted from startup view (2 chatter, 2 earlier direct replies;"),
+        "overflow direct replies must never be mislabeled as unhinted: {summary}"
+    );
 }

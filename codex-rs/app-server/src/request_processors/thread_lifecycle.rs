@@ -1125,13 +1125,14 @@ pub(super) const RESUME_ATTENTION_CONDENSED_PREFIX: &str = "Attention replay con
 pub(super) struct ResumeAttentionSelection {
     pub(super) notices: Vec<codex_app_server_protocol::ThreadAttentionNotification>,
     pub(super) omitted_chatter_count: usize,
+    pub(super) omitted_direct_reply_count: usize,
     pub(super) omitted_unhinted_count: usize,
     pub(super) total_ledger_count: usize,
 }
 
 impl ResumeAttentionSelection {
     pub(super) fn omitted_total(&self) -> usize {
-        self.omitted_chatter_count + self.omitted_unhinted_count
+        self.omitted_chatter_count + self.omitted_direct_reply_count + self.omitted_unhinted_count
     }
 
     pub(super) fn summary_message(&self) -> Option<String> {
@@ -1141,17 +1142,44 @@ impl ResumeAttentionSelection {
         }
         let shown = self.notices.len();
         let total = self.total_ledger_count;
-        Some(match (self.omitted_chatter_count, self.omitted_unhinted_count) {
-            (c, 0) => format!(
-                "{RESUME_ATTENTION_CONDENSED_PREFIX} {c} earlier chatter notices omitted from startup view (showing {shown} recent/active; all {total} remain intact in the attention ledger)."
-            ),
-            (0, u) => format!(
-                "{RESUME_ATTENTION_CONDENSED_PREFIX} {u} earlier unhinted notices omitted from startup view (showing {shown} recent/active; all {total} remain intact in the attention ledger)."
-            ),
-            (c, u) => format!(
-                "{RESUME_ATTENTION_CONDENSED_PREFIX} {omitted} earlier accepted notices omitted from startup view ({c} chatter, {u} unhinted; showing {shown} recent/active; all {total} remain intact in the attention ledger)."
-            ),
-        })
+        Some(
+            match (
+                self.omitted_chatter_count,
+                self.omitted_direct_reply_count,
+                self.omitted_unhinted_count,
+            ) {
+                (c, 0, 0) => format!(
+                    "{RESUME_ATTENTION_CONDENSED_PREFIX} {c} earlier chatter notices omitted from startup view (showing {shown} recent/active; all {total} remain intact in the attention ledger)."
+                ),
+                (0, d, 0) => format!(
+                    "{RESUME_ATTENTION_CONDENSED_PREFIX} {d} earlier direct replies omitted from startup view (showing {shown} recent/active; all {total} remain intact in the attention ledger)."
+                ),
+                (0, 0, u) => format!(
+                    "{RESUME_ATTENTION_CONDENSED_PREFIX} {u} earlier unhinted notices omitted from startup view (showing {shown} recent/active; all {total} remain intact in the attention ledger)."
+                ),
+                (c, d, u) => {
+                    let mut parts = Vec::with_capacity(3);
+                    if c > 0 {
+                        parts.push(format!("{c} chatter"));
+                    }
+                    if d > 0 {
+                        let label = if d == 1 {
+                            "earlier direct reply"
+                        } else {
+                            "earlier direct replies"
+                        };
+                        parts.push(format!("{d} {label}"));
+                    }
+                    if u > 0 {
+                        parts.push(format!("{u} unhinted"));
+                    }
+                    let breakdown = parts.join(", ");
+                    format!(
+                        "{RESUME_ATTENTION_CONDENSED_PREFIX} {omitted} earlier accepted notices omitted from startup view ({breakdown}; showing {shown} recent/active; all {total} remain intact in the attention ledger)."
+                    )
+                }
+            },
+        )
     }
 }
 
@@ -1221,10 +1249,13 @@ pub(super) fn select_attention_notices_for_resume(
 
     let mut selected = Vec::new();
     let mut omitted_chatter_count = 0usize;
+    let mut omitted_direct_reply_count = 0usize;
     let mut omitted_unhinted_count = 0usize;
     for (idx, notice) in notices.into_iter().enumerate() {
         if keep[idx] {
             selected.push(notice);
+        } else if is_direct_reply_notice(&notice) {
+            omitted_direct_reply_count += 1;
         } else if notice.presentation_hint
             == Some(codex_app_server_protocol::ThreadAttentionPresentationHint::Chatter)
         {
@@ -1236,6 +1267,7 @@ pub(super) fn select_attention_notices_for_resume(
     ResumeAttentionSelection {
         notices: selected,
         omitted_chatter_count,
+        omitted_direct_reply_count,
         omitted_unhinted_count,
         total_ledger_count,
     }
