@@ -1,10 +1,8 @@
 use super::thread_processor::THREAD_ITEMS_MAX_LIMIT;
 use super::thread_processor::thread_turns_page_size;
 use super::*;
-use crate::bespoke_event_handling::complete_command_execution_item;
 use crate::extensions::send_thread_warning;
 use crate::thread_state::ListenerStateCandidate;
-use codex_app_server_protocol::CommandExecutionStatus;
 use codex_app_server_protocol::McpToolCallStatus;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadQueueChangedNotification;
@@ -210,11 +208,8 @@ pub(super) async fn attach_created_thread_listener(
         !connection_ids.is_empty()
             && listener_task_context
                 .thread_state_manager
-                .thread_state(parent_thread_id)
+                .raw_events_enabled(parent_thread_id)
                 .await
-                .lock()
-                .await
-                .experimental_raw_events
     } else {
         false
     };
@@ -227,7 +222,9 @@ pub(super) async fn attach_created_thread_listener(
             continue;
         }
         if connection_ids.is_empty()
-            && (thread.multi_agent_version() != Some(MultiAgentVersion::V2)
+            && (!thread
+                .multi_agent_version()
+                .is_some_and(MultiAgentVersion::uses_v2_runtime)
                 || config_snapshot.ephemeral)
         {
             return;
@@ -360,7 +357,9 @@ async fn start_listener(
             &environments,
         )
         .await;
-    let is_v2_child = conversation.multi_agent_version() == Some(MultiAgentVersion::V2)
+    let is_v2_child = conversation
+        .multi_agent_version()
+        .is_some_and(MultiAgentVersion::uses_v2_runtime)
         && matches!(config_snapshot.session_source, SessionSource::SubAgent(_));
     let thread_settings_baseline = thread_settings_from_config_snapshot(&config_snapshot).ok();
     let thread_state = Arc::clone(listener_state.state());
@@ -1076,31 +1075,6 @@ async fn handle_thread_listener_command(
         ThreadListenerCommand::EmitThreadGoalSnapshot { state_db } => {
             send_thread_goal_snapshot_notification(outgoing, conversation_id, &state_db).await;
         }
-        ThreadListenerCommand::CompleteLateCommandApproval {
-            turn_id,
-            item_id,
-            completion_item,
-        } => {
-            let subscribers = thread_state_manager
-                .subscribed_connection_ids(conversation_id)
-                .await;
-            let outgoing = ThreadScopedOutgoingMessageSender::new(
-                Arc::clone(outgoing),
-                subscribers,
-                conversation_id,
-            );
-            complete_command_execution_item(
-                &conversation_id,
-                turn_id,
-                item_id,
-                *completion_item,
-                CommandExecutionStatus::Declined,
-                /*completed_at_ms*/ None,
-                &outgoing,
-                thread_state,
-            )
-            .await;
-        }
         ThreadListenerCommand::ResolveServerRequest {
             request_id,
             completion_tx,
@@ -1143,6 +1117,162 @@ fn attention_resume_markers(
     Some(markers.into_values().collect())
 }
 
+pub(super) const RESUME_ATTENTION_RECENT_LIMIT: usize = 8;
+pub(super) const RESUME_ATTENTION_DIRECT_REPLY_LIMIT: usize = 4;
+pub(super) const RESUME_ATTENTION_CONDENSED_PREFIX: &str = "Attention replay condensed:";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ResumeAttentionSelection {
+    pub(super) notices: Vec<codex_app_server_protocol::ThreadAttentionNotification>,
+    pub(super) omitted_chatter_count: usize,
+    pub(super) omitted_direct_reply_count: usize,
+    pub(super) omitted_unhinted_count: usize,
+    pub(super) total_ledger_count: usize,
+}
+
+impl ResumeAttentionSelection {
+    pub(super) fn omitted_total(&self) -> usize {
+        self.omitted_chatter_count + self.omitted_direct_reply_count + self.omitted_unhinted_count
+    }
+
+    pub(super) fn summary_message(&self) -> Option<String> {
+        let omitted = self.omitted_total();
+        if omitted == 0 {
+            return None;
+        }
+        let shown = self.notices.len();
+        let total = self.total_ledger_count;
+        Some(
+            match (
+                self.omitted_chatter_count,
+                self.omitted_direct_reply_count,
+                self.omitted_unhinted_count,
+            ) {
+                (c, 0, 0) => format!(
+                    "{RESUME_ATTENTION_CONDENSED_PREFIX} {c} earlier chatter notices omitted from startup view (showing {shown} recent/active; all {total} remain intact in the attention ledger)."
+                ),
+                (0, d, 0) => format!(
+                    "{RESUME_ATTENTION_CONDENSED_PREFIX} {d} earlier direct replies omitted from startup view (showing {shown} recent/active; all {total} remain intact in the attention ledger)."
+                ),
+                (0, 0, u) => format!(
+                    "{RESUME_ATTENTION_CONDENSED_PREFIX} {u} earlier unhinted notices omitted from startup view (showing {shown} recent/active; all {total} remain intact in the attention ledger)."
+                ),
+                (c, d, u) => {
+                    let mut parts = Vec::with_capacity(3);
+                    if c > 0 {
+                        parts.push(format!("{c} chatter"));
+                    }
+                    if d > 0 {
+                        let label = if d == 1 {
+                            "earlier direct reply"
+                        } else {
+                            "earlier direct replies"
+                        };
+                        parts.push(format!("{d} {label}"));
+                    }
+                    if u > 0 {
+                        parts.push(format!("{u} unhinted"));
+                    }
+                    let breakdown = parts.join(", ");
+                    format!(
+                        "{RESUME_ATTENTION_CONDENSED_PREFIX} {omitted} earlier accepted notices omitted from startup view ({breakdown}; showing {shown} recent/active; all {total} remain intact in the attention ledger)."
+                    )
+                }
+            },
+        )
+    }
+}
+
+fn is_legacy_direct_attention_origin(
+    origin: &codex_app_server_protocol::ThreadAttentionOrigin,
+) -> bool {
+    matches!(
+        origin.kind,
+        codex_app_server_protocol::ThreadAttentionOriginKind::Peer
+            | codex_app_server_protocol::ThreadAttentionOriginKind::Desk
+            | codex_app_server_protocol::ThreadAttentionOriginKind::DeskComment
+    )
+}
+
+fn is_direct_reply_notice(notice: &codex_app_server_protocol::ThreadAttentionNotification) -> bool {
+    match notice.presentation_hint {
+        Some(codex_app_server_protocol::ThreadAttentionPresentationHint::DirectReply) => true,
+        Some(codex_app_server_protocol::ThreadAttentionPresentationHint::Chatter) => false,
+        None => notice.origins.iter().any(is_legacy_direct_attention_origin),
+    }
+}
+
+/// Condense startup/resume attention presentation without mutating, acknowledging,
+/// clearing, or discarding any receipt in the canonical AttentionLedger.
+///
+/// Always retains:
+/// - 100% of Held notices (e.g., BlockingRequest / unanswered questions, AdmissionUncertain)
+/// - 100% of notices attached to the currently active turn
+/// - the most recent accepted notices overall (up to RESUME_ATTENTION_RECENT_LIMIT)
+/// - the most recent direct replies (typed presentationHint=directReply on native monitor
+///   batches, or legacy Peer/Desk/DeskComment origins, up to RESUME_ATTENTION_DIRECT_REPLY_LIMIT)
+///   so ambient chatter never hides a direct reply.
+///
+/// Old wrapped monitor receipts without a hint (presentation_hint == None) are tracked
+/// honestly as unhinted rather than misclassified as chatter.
+pub(super) fn select_attention_notices_for_resume(
+    notices: Vec<codex_app_server_protocol::ThreadAttentionNotification>,
+    active_turn_id: Option<&str>,
+) -> ResumeAttentionSelection {
+    let total_ledger_count = notices.len();
+    let mut keep = vec![false; total_ledger_count];
+    let mut recent_accepted = 0usize;
+    let mut recent_direct = 0usize;
+
+    for (idx, notice) in notices.iter().enumerate().rev() {
+        match &notice.admission {
+            codex_app_server_protocol::ThreadAttentionResponse::Held { .. } => {
+                keep[idx] = true;
+            }
+            codex_app_server_protocol::ThreadAttentionResponse::Accepted { turn_id, .. } => {
+                if active_turn_id.is_some_and(|active| turn_id.as_deref() == Some(active)) {
+                    keep[idx] = true;
+                }
+                if recent_accepted < RESUME_ATTENTION_RECENT_LIMIT {
+                    keep[idx] = true;
+                    recent_accepted += 1;
+                }
+                if is_direct_reply_notice(notice)
+                    && recent_direct < RESUME_ATTENTION_DIRECT_REPLY_LIMIT
+                {
+                    keep[idx] = true;
+                    recent_direct += 1;
+                }
+            }
+        }
+    }
+
+    let mut selected = Vec::new();
+    let mut omitted_chatter_count = 0usize;
+    let mut omitted_direct_reply_count = 0usize;
+    let mut omitted_unhinted_count = 0usize;
+    for (idx, notice) in notices.into_iter().enumerate() {
+        if keep[idx] {
+            selected.push(notice);
+        } else if is_direct_reply_notice(&notice) {
+            omitted_direct_reply_count += 1;
+        } else if notice.presentation_hint
+            == Some(codex_app_server_protocol::ThreadAttentionPresentationHint::Chatter)
+        {
+            omitted_chatter_count += 1;
+        } else {
+            omitted_unhinted_count += 1;
+        }
+    }
+    ResumeAttentionSelection {
+        notices: selected,
+        omitted_chatter_count,
+        omitted_direct_reply_count,
+        omitted_unhinted_count,
+        total_ledger_count,
+    }
+}
+
 /// Shared by warm listener resume and cold CLIENT resume, after the native
 /// response/usage/goal/request replay and before idle. Receipts are independent.
 pub(super) async fn restore_attention_after_resume(
@@ -1170,9 +1300,12 @@ pub(super) async fn restore_attention_after_resume(
         state.active_turn_id().map(str::to_owned)
     };
     let markers = match presentation {
-        Ok(presentation) => {
-            attention_resume_markers(conversation_id, presentation, foreground, active_turn_id)
-        }
+        Ok(presentation) => attention_resume_markers(
+            conversation_id,
+            presentation,
+            foreground,
+            active_turn_id.clone(),
+        ),
         Err(error) => {
             tracing::warn!(%error, thread_id = %conversation_id, "native attention source/view unavailable");
             None
@@ -1198,9 +1331,24 @@ pub(super) async fn restore_attention_after_resume(
         )
         .await;
     }
-    match conversation.attention_snapshot().await {
+    match conversation.attention_snapshot_chronological().await {
         Ok(notices) => {
-            for notice in notices {
+            let selection =
+                select_attention_notices_for_resume(notices, active_turn_id.as_deref());
+            if let Some(message) = selection.summary_message() {
+                outgoing
+                    .send_server_notification_to_connections(
+                        &[connection_id],
+                        ServerNotification::Warning(
+                            codex_app_server_protocol::WarningNotification {
+                                thread_id: Some(conversation_id.to_string()),
+                                message,
+                            },
+                        ),
+                    )
+                    .await;
+            }
+            for notice in selection.notices {
                 outgoing
                     .send_server_notification_to_connections(
                         &[connection_id],

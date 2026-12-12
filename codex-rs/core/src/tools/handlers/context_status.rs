@@ -58,12 +58,12 @@ impl ToolOutput for ContextStatusOutput {
             .to_response_item(call_id, payload)
     }
 
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        serde_json::to_value(self).unwrap_or_else(|err| {
+    fn code_mode_result(&self, _payload: &ToolPayload) -> codex_code_mode::CodeModeToolResult {
+        codex_code_mode::CodeModeToolResult::from(serde_json::to_value(self).unwrap_or_else(|err| {
             JsonValue::String(format!(
                 "failed to serialize context status tool output: {err}"
             ))
-        })
+        }))
     }
 }
 
@@ -78,10 +78,7 @@ impl ToolExecutor<ToolInvocation> for ContextStatusHandler {
         create_context_status_tool()
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             if !matches!(invocation.payload, ToolPayload::Function { .. }) {
                 return Err(FunctionCallError::RespondToModel(

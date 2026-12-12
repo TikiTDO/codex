@@ -11,6 +11,7 @@ pub use codex_protocol::attention::ThreadAttentionHeldReason;
 pub use codex_protocol::attention::ThreadAttentionNotification;
 pub use codex_protocol::attention::ThreadAttentionOrigin;
 pub use codex_protocol::attention::ThreadAttentionOriginKind;
+pub use codex_protocol::attention::ThreadAttentionPresentationHint;
 pub use codex_protocol::attention::ThreadAttentionResponse;
 use serde::Deserialize;
 use serde::Serialize;
@@ -32,6 +33,10 @@ pub struct ThreadAttentionParams {
     /// Stable id for this exact captured batch; retries retain it.
     pub batch_id: String,
     pub origins: Vec<ThreadAttentionOrigin>,
+    /// Optional, receipt-neutral presentation hint from the caller's routing policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub presentation_hint: Option<ThreadAttentionPresentationHint>,
 }
 
 impl ThreadAttentionParams {
@@ -122,6 +127,7 @@ mod tests {
                 source_ref: "cue:004dd2d8-eec1-46b2-b540-a1e76c7646b8".to_string(),
                 sender: Some("rook-01a0cedd86e4".to_string()),
             }],
+            presentation_hint: None,
         }
     }
 

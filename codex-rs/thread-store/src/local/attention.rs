@@ -614,7 +614,7 @@ fn scan_source<R: Read>(
             if let Some(view) = presentation.as_mut()
                 && visible_start.is_some_and(|start| ordinal >= start)
             {
-                if let RolloutItem::EventMsg(EventMsg::AttentionTurnStarted(marker)) = &line.item
+                if let RolloutItem::EventMsg { event: EventMsg::AttentionTurnStarted(marker), .. } = &line.item
                     && marker.thread_id == thread_id.to_string()
                 {
                     view.markers.push(marker.clone());
@@ -631,7 +631,7 @@ fn scan_source<R: Read>(
                     );
                 }
             }
-            if let RolloutItem::EventMsg(EventMsg::ThreadAttention(notice)) = line.item {
+            if let RolloutItem::EventMsg { event: EventMsg::ThreadAttention(notice), .. } = line.item {
                 result.notices.push(notice);
             }
             ordinal = ordinal

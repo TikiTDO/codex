@@ -68,6 +68,11 @@ struct LedgerState {
     readiness: Readiness,
     closing: bool,
     notices: HashMap<String, ThreadAttentionNotification>,
+    /// Monotonic observation sequence per batch_id (rollout order on cold recovery,
+    /// then live admission order). Preserves true chronology even when batch_ids are
+    /// hashes or non-monotonic labels. Never drops or mutates ledger receipts.
+    order: HashMap<String, u64>,
+    next_seq: u64,
 }
 
 impl LedgerState {
@@ -99,12 +104,33 @@ impl LedgerState {
                     "wrong identity or incomplete canonical coverage".into(),
                 ));
             }
-            reduce(thread_id, snapshot.notices)
+            let mut recovered_order = HashMap::new();
+            let mut last_seen: HashMap<String, ThreadAttentionNotification> = HashMap::new();
+            let mut next_seq = 0u64;
+            let thread_id_str = thread_id.to_string();
+            for notice in &snapshot.notices {
+                if notice.thread_id != thread_id_str {
+                    continue;
+                }
+                if last_seen
+                    .get(&notice.batch_id)
+                    .is_some_and(|previous| previous.same_canonical_receipt(notice))
+                {
+                    continue;
+                }
+                last_seen.insert(notice.batch_id.clone(), notice.clone());
+                recovered_order.insert(notice.batch_id.clone(), next_seq);
+                next_seq = next_seq.saturating_add(1);
+            }
+            let notices = reduce(thread_id, snapshot.notices)?;
+            Ok((notices, recovered_order, next_seq))
         }
         .await;
         match recovered {
-            Ok(notices) => {
+            Ok((notices, recovered_order, next_seq)) => {
                 self.notices = notices;
+                self.order = recovered_order;
+                self.next_seq = next_seq;
                 self.readiness = Readiness::Ready;
                 Ok(())
             }
@@ -145,6 +171,12 @@ impl LedgerState {
         }
         Ok(None)
     }
+
+    fn record_order(&mut self, batch_id: &str) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.order.insert(batch_id.to_owned(), seq);
+    }
 }
 
 impl AttentionLedger {
@@ -157,6 +189,24 @@ impl AttentionLedger {
         state.ensure_ready(thread_id, live).await?;
         let mut notices = state.notices.values().cloned().collect::<Vec<_>>();
         notices.sort_by(|a, b| a.batch_id.cmp(&b.batch_id));
+        Ok(notices)
+    }
+
+    /// Complete canonical receipt snapshot in chronological observation order
+    /// (oldest first, newest last), without mutating or pruning the ledger.
+    pub(crate) async fn snapshot_chronological(
+        &self,
+        thread_id: ThreadId,
+        live: Option<&LiveThread>,
+    ) -> Result<Vec<ThreadAttentionNotification>, AttentionError> {
+        let mut state = self.state.lock().await;
+        state.ensure_ready(thread_id, live).await?;
+        let mut notices = state.notices.values().cloned().collect::<Vec<_>>();
+        notices.sort_by(|a, b| {
+            let order_a = state.order.get(&a.batch_id).copied().unwrap_or(u64::MAX);
+            let order_b = state.order.get(&b.batch_id).copied().unwrap_or(u64::MAX);
+            order_a.cmp(&order_b).then_with(|| a.batch_id.cmp(&b.batch_id))
+        });
         Ok(notices)
     }
 
@@ -246,6 +296,7 @@ pub(crate) async fn handle(
         .state
         .notices
         .insert(notice.batch_id.clone(), notice.clone());
+    transaction.state.record_order(&notice.batch_id);
     // No admission is possible until the uncertain intent is confirmed durable.
     persist(live, &notice).await?;
     notice.admission = if blocking_request {
@@ -260,6 +311,7 @@ pub(crate) async fn handle(
         .state
         .notices
         .insert(notice.batch_id.clone(), notice.clone());
+    transaction.state.record_order(&notice.batch_id);
     transaction.settled = true;
     drop(transaction);
     // A missing notification or reply cannot retract a durable final admission.
@@ -384,6 +436,7 @@ mod tests {
             admission: ThreadAttentionResponse::Held {
                 reason: ThreadAttentionHeldReason::AdmissionUncertain,
             },
+            presentation_hint: None,
         }
     }
     #[test]

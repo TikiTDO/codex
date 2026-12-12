@@ -44,6 +44,16 @@
           },
           "type": "array"
         },
+        "presentationHint": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadAttentionPresentationHint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "threadId": {
           "type": "string"
         }
@@ -86,6 +96,14 @@
         "deskComment",
         "monitor",
         "periodic"
+      ],
+      "type": "string"
+    },
+    "ThreadAttentionPresentationHint": {
+      "description": "Optional, receipt-neutral presentation hint supplied by the caller's routing policy. Absence means unknown/unclassified, never chatter. Never alters source binding or quarantine.",
+      "enum": [
+        "directReply",
+        "chatter"
       ],
       "type": "string"
     },

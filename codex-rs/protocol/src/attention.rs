@@ -64,6 +64,16 @@ pub enum ThreadAttentionResponse {
     },
 }
 
+/// Optional, receipt-neutral presentation hint supplied by the caller's routing policy.
+/// Absence means unknown/unclassified, never chatter. Never alters source binding or quarantine.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum ThreadAttentionPresentationHint {
+    DirectReply,
+    Chatter,
+}
+
 /// A thread-scoped notice persists independently of model-visible messages.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +83,20 @@ pub struct ThreadAttentionNotification {
     pub batch_id: String,
     pub origins: Vec<ThreadAttentionOrigin>,
     pub admission: ThreadAttentionResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub presentation_hint: Option<ThreadAttentionPresentationHint>,
+}
+
+impl ThreadAttentionNotification {
+    /// Canonical receipt binding and settled outcome, ignoring the optional
+    /// presentation hint so mixed-version retries/replays never break binding.
+    pub fn same_canonical_receipt(&self, other: &Self) -> bool {
+        self.thread_id == other.thread_id
+            && self.batch_id == other.batch_id
+            && self.origins == other.origins
+            && self.admission == other.admission
+    }
 }
 
 /// Core emits this before spawning an idle attention task. It is provenance,
@@ -191,6 +215,30 @@ mod tests {
         let origin_ts = ThreadAttentionOrigin::decl();
         assert!(origin_ts.contains("sender?: string,"), "{origin_ts}");
         assert!(!origin_ts.contains("sender?: string | null"), "{origin_ts}");
+        let notice_ts = ThreadAttentionNotification::decl();
+        assert!(
+            notice_ts.contains("presentationHint?: ThreadAttentionPresentationHint,"),
+            "{notice_ts}"
+        );
+        assert!(
+            !notice_ts.contains("presentationHint?: ThreadAttentionPresentationHint | null"),
+            "{notice_ts}"
+        );
+        let hinted = ThreadAttentionNotification {
+            thread_id: "t".into(),
+            batch_id: "b".into(),
+            origins: vec![origin(None)],
+            admission: accepted(None),
+            presentation_hint: Some(ThreadAttentionPresentationHint::DirectReply),
+        };
+        assert_eq!(
+            serde_json::to_value(&hinted).unwrap()["presentationHint"],
+            json!("directReply")
+        );
+        let mut unhinted = hinted.clone();
+        unhinted.presentation_hint = None;
+        assert!(serde_json::to_value(&unhinted).unwrap().get("presentationHint").is_none());
+        assert!(hinted.same_canonical_receipt(&unhinted));
     }
 
     #[test]
@@ -210,6 +258,7 @@ mod tests {
                 admission: ThreadAttentionResponse::Held {
                     reason: ThreadAttentionHeldReason::Busy,
                 },
+                presentation_hint: None,
             },
             request: Box::new(TurnInputRequest::user_input(vec![
                 crate::user_input::UserInput::Text {
